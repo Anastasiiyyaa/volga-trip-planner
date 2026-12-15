@@ -10,7 +10,11 @@ import os
 from pathlib import Path
 from typing import List
 
+from dotenv import load_dotenv
+
 BASE_DIR: Path = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
+load_dotenv(BASE_DIR.parent / ".env")
 DATA_DIR: Path = BASE_DIR / "data"
 STATIC_DIR: Path = BASE_DIR / "static"
 IMAGES_DIR: Path = STATIC_DIR / "images"
