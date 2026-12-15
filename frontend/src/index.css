@@ -1,0 +1,166 @@
+:root {
+    --primary-color: #8B4513;
+    --primary-dark: #654321;
+    --secondary-color: #CD853F;
+    --accent-color: #DAA520;
+    --text-dark: #2C1810;
+    --text-light: #F5F5DC;
+    --bg-light: #FFF8DC;
+    --bg-white: #FFFFFF;
+    --shadow: 0 4px 20px rgba(139, 69, 19, 0.1);
+    --shadow-hover: 0 8px 30px rgba(139, 69, 19, 0.15);
+    --transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+}
+/* === ОЦЕНКА ОТВЕТА === */
+.rating-block {
+    margin-top: 1.5rem;
+    padding: 1rem;
+    background: #f9f9f9;
+    border-radius: 16px;
+}
+.rating-criteria {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+    margin: 1rem 0;
+}
+.rating-item {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+}
+.rating-item span:first-child {
+    font-weight: 500;
+}
+.stars {
+    display: flex;
+    gap: 0.3rem;
+    cursor: pointer;
+}
+.stars span {
+    font-size: 1.8rem;
+    color: #ccc;
+    transition: color 0.2s;
+}
+.stars span.selected,
+.stars span:hover {
+    color: gold;
+}
+/* === КОММЕНТАРИИ === */
+.comments-section {
+    margin-top: 2rem;
+}
+.comments-list {
+    max-height: 400px;
+    overflow-y: auto;
+    margin-bottom: 1rem;
+}
+.comment-item {
+    background: #f5f5f5;
+    border-radius: 12px;
+    padding: 1rem;
+    margin-bottom: 1rem;
+    display: flex;
+    gap: 1rem;
+    flex-wrap: wrap;
+}
+.comment-avatar {
+    width: 48px;
+    height: 48px;
+    border-radius: 50%;
+    background: var(--primary-color);
+    color: white;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: bold;
+    font-size: 1.2rem;
+}
+.comment-content {
+    flex: 1;
+}
+.comment-author {
+    font-weight: bold;
+    color: var(--primary-dark);
+}
+.comment-time {
+    font-size: 0.75rem;
+    color: #888;
+    margin-left: 0.5rem;
+}
+.comment-text {
+    margin-top: 0.3rem;
+}
+.comment-photo {
+    margin-top: 0.5rem;
+    max-width: 200px;
+    border-radius: 8px;
+    cursor: pointer;
+}
+.add-comment {
+    background: white;
+    padding: 1rem;
+    border-radius: 12px;
+    box-shadow: var(--shadow);
+}
+.comment-input {
+    width: 100%;
+    padding: 0.75rem;
+    border: 1px solid #ddd;
+    border-radius: 8px;
+    font-family: inherit;
+}
+* {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+}
+
+body {
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    color: var(--text-dark);
+    background-color: var(--bg-light);
+    line-height: 1.6;
+    overflow-x: hidden;
+}
+
+h1, h2, h3, h4, h5, h6 {
+    font-family: 'Playfair Display', serif;
+    font-weight: 700;
+}
+
+
+/* Scrollbar */
+::-webkit-scrollbar {
+    width: 10px;
+}
+
+::-webkit-scrollbar-track {
+    background: var(--bg-light);
+}
+
+::-webkit-scrollbar-thumb {
+    background: var(--secondary-color);
+    border-radius: 5px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+    background: var(--primary-color);
+}
+/* Анимация появления секций */
+.section {
+    animation: fadeSlideIn 0.4s ease-out;
+}
+
+@keyframes fadeSlideIn {
+    from {
+        opacity: 0;
+        transform: translateY(15px);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
