@@ -33,7 +33,7 @@ py -3 -m venv .venv       # Linux/macOS: python3 -m venv .venv
 # Windows: .venv\Scripts\activate ; Linux/macOS: source .venv/bin/activate
 pip install -r requirements.txt
 copy ..\.env.example .env # Linux/macOS: cp ../.env.example .env ; затем заполните .env
-python app.py             # или: flask --app app run --host 0.0.0.0 --port 5000
+py app.py             # или: flask --app app run --host 0.0.0.0 --port 5000
 ```
 
 Приложение создаётся фабрикой `create_app()`. Ошибка инициализации RAG логируется, но не останавливает сервер: endpoint `/api/status` покажет `rag_available: false`.
