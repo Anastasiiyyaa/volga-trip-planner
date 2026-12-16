@@ -25,6 +25,75 @@ from utils.logging import configure_logging  # noqa: E402
 
 KAZAN_START_POINT = (55.7963, 49.1088)
 
+CATEGORY_RU = {
+    "administrative_building": "административное здание",
+    "ancient_sites": "древние городища и памятники",
+    "belfry": "колокольня",
+    "churches": "церкви и соборы",
+    "ethno_centers": "этнографические центры",
+    "festivals": "фестивальные площадки",
+    "fortresses": "крепости и кремли",
+    "holy_places": "святые места",
+    "kurgans": "курганы",
+    "monument": "памятники и монументы",
+    "museums": "музеи",
+    "natural_object": "природные объекты",
+    "necropolis": "некрополи",
+    "public_space": "парки и общественные пространства",
+    "walking street": "пешеходные улицы",
+    "walking_street": "пешеходные улицы",
+}
+
+MODE_RU = {
+    "balanced": "сбалансированный",
+    "budget": "экономный (бюджетный)",
+    "express": "экспресс",
+}
+
+TRANSPORT_RU = {"car": "автомобиль", "foot": "пешком"}
+
+WEATHER_RU = {"clear": "ясно", "rain": "дождь"}
+
+SEASON_RU = {"s": "лето", "w": "зима", "sp": "весна", "a": "осень"}
+
+INDOOR_RU = {0: "закрытый (в помещении)", 1: "открытый (на воздухе)", 2: "смешанный"}
+
+PROFILE_INFO = {
+    "balanced_tourist": (
+        "сбалансированный турист",
+        "универсальная автомобильная поездка на целый день: максимум пользы "
+        "при разумных времени и бюджете.",
+    ),
+    "budget_tourist": (
+        "экономный турист",
+        "жёсткий бюджет 1000 ₽ и режим budget сильнее всего штрафуют стоимость; "
+        "интересуют древние городища и курганы.",
+    ),
+    "express_tourist": (
+        "турист-экспресс",
+        "всего 240 минут и режим express: важнее успеть больше объектов с высокой "
+        "полезностью, транспортные и ценовые затраты влияют слабее.",
+    ),
+    "rainy_family": (
+        "семья с детьми в дождливую погоду",
+        "поездка с детьми (только family-friendly и доступные объекты) под дождём: "
+        "погодный коэффициент снижает привлекательность открытых мест, поэтому "
+        "выбираются преимущественно закрытые объекты.",
+    ),
+    "foot_center": (
+        "пеший турист по центру",
+        "короткий пеший маршрут на 180 минут в режиме express: расстояния "
+        "считаются для ходьбы, поэтому маршрут компактный и сильно отличается "
+        "от автомобильных.",
+    ),
+}
+
+VIOLATION_RU = {
+    "time": "превышен лимит времени",
+    "budget": "превышен бюджет",
+    "duplicates": "в маршруте есть повторяющиеся объекты",
+}
+
 
 def build_profiles() -> List[Tuple[str, UserProfile]]:
     """Four required profiles plus a short walking profile for diversity."""
@@ -115,6 +184,198 @@ def build_profiles() -> List[Tuple[str, UserProfile]]:
     ]
 
 
+def format_violations(violations: Sequence[str]) -> str:
+    """Translate constraint violation codes to human-readable Russian."""
+    parts: List[str] = []
+    for violation in violations:
+        if violation in VIOLATION_RU:
+            parts.append(VIOLATION_RU[violation])
+            continue
+        if ":" in violation:
+            kind, raw = violation.split(":", 1)
+            if kind == "hours":
+                parts.append(f"объект {raw} закрыт в момент посещения (часы работы)")
+            elif kind == "hours_unknown":
+                parts.append(f"часы работы объекта {raw} неизвестны (строгий режим)")
+            elif kind == "accessibility":
+                parts.append(f"объект {raw} недостаточно доступен")
+            elif kind == "family":
+                parts.append(f"объект {raw} не подходит для поездки с детьми")
+            else:
+                parts.append(violation)
+            continue
+        parts.append(violation)
+    return "; ".join(parts)
+
+
+def format_category(category: str) -> str:
+    ru = CATEGORY_RU.get(category)
+    if ru:
+        return f"{category} ({ru})"
+    fallback = category.replace("_", " ") if category else "не указана"
+    return f"{category} ({fallback})" if category else fallback
+
+
+def format_clock(minutes: float) -> str:
+    total = int(round(minutes)) % 1440
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def format_start_label(profile: UserProfile) -> str:
+    if profile.start_point is None:
+        return "не задана (маршрут начинается сразу с первого объекта)"
+    lat, lon = profile.start_point
+    if (
+        abs(lat - KAZAN_START_POINT[0]) < 1e-6
+        and abs(lon - KAZAN_START_POINT[1]) < 1e-6
+    ):
+        return f"Казань ({lat:.4f}, {lon:.4f})"
+    return f"точка ({lat:.4f}, {lon:.4f})"
+
+
+def format_profile_block(profile_name: str, profile: UserProfile) -> List[str]:
+    title, summary = PROFILE_INFO.get(
+        profile_name, (profile_name, "пользовательский профиль без описания.")
+    )
+    mode_ru = MODE_RU.get(profile.mode, profile.mode)
+    transport_ru = TRANSPORT_RU.get(profile.transport, profile.transport)
+    weather_ru = WEATHER_RU.get(profile.weather, profile.weather)
+    season_raw = profile.current_season
+    if season_raw is None:
+        season_text = "не указан"
+    else:
+        season_text = f"{season_raw} ({SEASON_RU.get(str(season_raw), season_raw)})"
+    if profile.interests:
+        interests_text = "; ".join(
+            f"{CATEGORY_RU.get(category, category)} ({category}) — вес {weight:g}"
+            for category, weight in profile.interests.items()
+        )
+    else:
+        interests_text = "не заданы"
+    start_time = 540 if profile.start_time is None else profile.start_time
+    lines = [
+        f"ПРОФИЛЬ {profile_name} — {title}",
+        f"  Описание: {summary}",
+        (
+            f"  Бюджет: {profile.budget:.0f} ₽ | "
+            f"Лимит времени: {profile.time_limit:.0f} мин "
+            f"({profile.time_limit / 60.0:.1f} ч) | "
+            f"Режим: {profile.mode} ({mode_ru})"
+        ),
+        (
+            f"  Транспорт: {profile.transport} ({transport_ru}) | "
+            f"Старт: {format_start_label(profile)}, отправление в {format_clock(float(start_time))}"
+        ),
+        f"  Интересы: {interests_text}",
+        (
+            f"  С детьми: {'да' if profile.with_children else 'нет'} | "
+            f"Мин. доступность: {profile.accessibility_min} | "
+            f"Сезон: {season_text} | "
+            f"Погода: {profile.weather} ({weather_ru})"
+        ),
+    ]
+    return lines
+
+
+def format_solution_details(
+    problem: Problem,
+    solution: Solution,
+    algorithm_name: str,
+) -> List[str]:
+    """Build a Russian step-by-step description of one solution."""
+    route = solution.route
+    graph = problem.graph
+    attractions_by_id = {a.id: a for a in problem.attractions}
+    if algorithm_name == "greedy":
+        algorithm_ru = (
+            "жадный алгоритм: на каждом шаге добавляет объект с лучшей "
+            "полезностью на минуту в пределах времени и бюджета"
+        )
+    else:
+        algorithm_ru = (
+            "случайный перебор: пробует случайные наборы совместимых объектов "
+            "и оставляет лучший по fitness (baseline)"
+        )
+    feasible_ru = "да" if route.feasible else "нет"
+    if route.violations:
+        feasible_ru += f" ({format_violations(route.violations)})"
+    lines = [
+        f"  Алгоритм: {algorithm_name} — {algorithm_ru}",
+        (
+            f"  Итог: объектов {len(route.attraction_ids)} | "
+            f"fitness {route.fitness:.4f} | допустим: {feasible_ru} | "
+            f"время {route.total_time:.1f} мин | "
+            f"стоимость {route.total_cost:.0f} ₽ | "
+            f"расстояние {route.total_distance_km:.1f} км | "
+            f"работа {solution.elapsed_sec:.4f} с"
+        ),
+    ]
+    if not route.attraction_ids:
+        lines.append("  Маршрут пуст: ни один объект не прошёл ограничения.")
+        return lines
+
+    start_label = format_start_label(problem.profile)
+    start_clock = 540.0 if problem.profile.start_time is None else float(problem.profile.start_time)
+    lines.append("  Маршрут по шагам:")
+    previous_index: Optional[int] = graph.start_index
+    previous_name = f"старта — {start_label}"
+    cumulative_time = 0.0
+    cumulative_cost = 0.0
+    cumulative_distance = 0.0
+    for number, attraction_id in enumerate(route.attraction_ids, start=1):
+        index = graph.index_by_id(attraction_id)
+        attraction = attractions_by_id.get(attraction_id)
+        if previous_index is not None:
+            leg_distance = graph.distance(previous_index, index)
+            leg_duration = graph.duration(previous_index, index)
+            leg_text = (
+                f"от {previous_name}: {leg_distance:.2f} км, "
+                f"{leg_duration:.1f} мин в пути"
+            )
+        else:
+            leg_distance = 0.0
+            leg_duration = 0.0
+            leg_text = "стартовая точка не задана — расстояние до объекта не считается"
+        visit_duration = problem.objective.s_duration(index)
+        cumulative_distance += leg_distance
+        cumulative_time += leg_duration + visit_duration
+        if attraction is not None:
+            name = attraction.name or f"объект {attraction_id}"
+            price_rub = attraction.price_rub
+            cumulative_cost += float(price_rub)
+            category_text = format_category(attraction.category)
+            family_text = "да" if attraction.family_friendly else "нет"
+            indoor_text = INDOOR_RU.get(
+                attraction.indoor, f"тип {attraction.indoor}"
+            )
+            lines.append(f"    {number}) [{attraction_id}] {name}")
+            lines.append(
+                f"       категория: {category_text} | билет: {price_rub} ₽ | "
+                f"осмотр: {visit_duration:.1f} мин | "
+                f"S_eff (привлекательность): {problem.utility.s(index):.4f}"
+            )
+            lines.append(
+                f"       доступность: {attraction.accessibility} | "
+                f"для детей: {family_text} | тип объекта: {indoor_text}"
+            )
+        else:
+            lines.append(f"    {number}) [{attraction_id}] объект отсутствует в CSV")
+        lines.append(
+            f"       {leg_text}; накоплено: ~{format_clock(start_clock + cumulative_time)} "
+            f"(в пути и осмотре {cumulative_time:.1f} мин), "
+            f"билетов на {cumulative_cost:.0f} ₽, пройдено {cumulative_distance:.1f} км"
+        )
+        previous_index = index
+        previous_name = f"[{attraction_id}] {name}" if attraction is not None else f"[{attraction_id}]"
+    lines.append(
+        f"  Проверка итогов: суммарно в пути и на осмотр {cumulative_time:.1f} мин "
+        f"при лимите {problem.profile.time_limit:.0f} мин, "
+        f"билеты {cumulative_cost:.0f} ₽ при бюджете {problem.profile.budget:.0f} ₽, "
+        f"общее расстояние {cumulative_distance:.1f} км."
+    )
+    return lines
+
+
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Compare greedy and random_search across profiles"
@@ -193,6 +454,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"Attractions: {problems[profiles[0][0]].n()} | "
         f"OSRM matrices used: {has_osrm} | random_search k={args.k_random}"
     )
+    lines.append(
+        "Пояснения на русском: ниже для каждого профиля показаны его параметры, "
+        "выбранные объекты и расстояния между соседними точками."
+    )
+    lines.append("")
+    lines.append("=" * 80)
+    lines.append("ПОДРОБНОЕ ОПИСАНИЕ ПРОФИЛЕЙ И МАРШРУТОВ")
+    lines.append("=" * 80)
+    for profile_name, profile in profiles:
+        lines.append("")
+        lines.extend(format_profile_block(profile_name, profile))
+        problem = problems[profile_name]
+        for algorithm_name in ("greedy", "random_search"):
+            lines.append("")
+            lines.extend(
+                format_solution_details(
+                    problem, results[profile_name][algorithm_name], algorithm_name
+                )
+            )
+        lines.append("-" * 80)
+
+    lines.append("")
+    lines.append("=" * 80)
+    lines.append("СВОДНАЯ ТАБЛИЦА И СРАВНЕНИЕ")
+    lines.append("=" * 80)
     lines.append("")
     header = (
         f"{'profile':<18} | {'algorithm':<13} | {'n_visited':>9} | "
