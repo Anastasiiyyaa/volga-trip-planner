@@ -1,14 +1,28 @@
-"""Algorithms package scaffold."""
-
-# Реализации алгоритмов — следующий этап (часть 2). Здесь только интерфейс и реестр.
+"""Algorithms package: optimiser protocol, registry and implementations."""
 
 from __future__ import annotations
 
-from typing import Dict, Type
-
 from .base import BaseOptimizer, Optimizer
+from .greedy import GreedyAlgorithm
+from .random_search import RandomSearch
 
-# Реестр алгоритмов пуст до реализации части 2.
-ALGORITHMS: Dict[str, Type[BaseOptimizer]] = {}
+ALGORITHMS: dict[str, type] = {
+    "greedy": GreedyAlgorithm,
+    "random_search": RandomSearch,
+}
 
-__all__ = ["ALGORITHMS", "BaseOptimizer", "Optimizer"]
+
+def get_algorithm(name: str) -> type:
+    if name not in ALGORITHMS:
+        raise KeyError(f"Unknown algorithm: {name}")
+    return ALGORITHMS[name]
+
+
+__all__ = [
+    "ALGORITHMS",
+    "BaseOptimizer",
+    "GreedyAlgorithm",
+    "Optimizer",
+    "RandomSearch",
+    "get_algorithm",
+]

@@ -1,4 +1,4 @@
-"""Optimizer protocol and base class (no algorithm implementations yet)."""
+"""Optimizer protocol and base class for route optimisation algorithms."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ class Optimizer(Protocol):
 
 
 class BaseOptimizer:
-    """Convenience base class; algorithms are implemented on the next stage."""
+    """Convenience base class for route optimisation algorithms."""
 
     name: str = "base"
 
