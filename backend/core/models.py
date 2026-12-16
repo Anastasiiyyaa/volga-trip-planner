@@ -168,9 +168,20 @@ class Solution:
     """Result returned by an optimiser implementation."""
 
     route: Route = field(default_factory=Route)
+    fitness: float = 0.0
     algorithm: str = ""
     seed: Optional[int] = None
-    runtime_sec: float = 0.0
     iterations: int = 0
+    elapsed_sec: float = 0.0
     history: List[float] = field(default_factory=list)
-    extra: Dict[str, Any] = field(default_factory=dict)
+    meta: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def runtime_sec(self) -> float:
+        """Backward-compatible alias for ``elapsed_sec``."""
+        return self.elapsed_sec
+
+    @property
+    def extra(self) -> Dict[str, Any]:
+        """Backward-compatible alias for ``meta``."""
+        return self.meta
