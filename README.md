@@ -90,7 +90,7 @@ python scripts/build_faiss_index.py   # Windows без активированн�
 
 ## Алгоритмическое ядро (`backend/core`)
 
-`backend/core/` — изолированная библиотека на чистом Python (стандартная библиотека и опционально `numpy` для чтения `.npy`), без Flask, LangChain, FAISS, `requests` и pandas. Она содержит данные, граф, полезность, целевую функцию, ограничения и оценку маршрута; реализации алгоритмов оптимизации появятся на следующем этапе.
+`backend/core/` — изолированная библиотека на чистом Python (стандартная библиотека и опционально `numpy` для чтения `.npy`), без Flask, LangChain, FAISS, `requests` и pandas. Она содержит данные, граф, полезность, целевую функцию, ограничения, оценку маршрута и базовые алгоритмы `greedy` и `random_search`; SA, GA, GRASP, ABC, 2-opt и гибриды появятся на следующем этапе.
 
 - `models.py` — dataclass'ы (`Attraction`, `WorkingHours`, `TimeSlot`, `UserProfile`, `Route`, `RouteEval`, `Solution`).
 - `data.py` — загрузка `attractions.csv` и парсер `working_hours`.
@@ -99,11 +99,11 @@ python scripts/build_faiss_index.py   # Windows без активированн�
 - `objective.py` — `ObjectiveFunction` с режимами `balanced`, `budget`, `express`.
 - `constraints.py` — `ConstraintChecker` (время, бюджет, доступность, family-friendly, часы работы, дубликаты).
 - `route_evaluator.py`, `problem.py`, `metrics.py` — сборка `Problem`, оценка маршрута и метрики.
-- `algorithms/` — заготовка: `Protocol Optimizer`, `BaseOptimizer` и пустой реестр `ALGORITHMS`.
+- `algorithms/` — `Protocol Optimizer`, `BaseOptimizer`, реализации `GreedyAlgorithm` (`greedy.py`) и `RandomSearch` (`random_search.py`), реестр `ALGORITHMS = {"greedy": ..., "random_search": ...}` и `get_algorithm(name)`.
 
 `OSRM_MATRICES_DIR` указывает на папку с `distance.npy` и `duration.npy`. Если папка пуста или файлов нет — ядро автоматически переходит на Haversine и пишет warning в лог. Готовые матрицы для 140 объектов уже лежат в `backend/data/matrices/`.
 
-Smoke-тест ядра (без алгоритмов):
+Smoke-тест ядра (наивный маршрут, без алгоритмов оптимизации):
 
 ```bash
 cd backend
@@ -112,6 +112,46 @@ python scripts/check_core.py --no-osrm  # принудительно Haversine
 ```
 
 Скрипт выводит число загруженных объектов, признак использования OSRM, первые 5 значений `S_effective`, метрики наивного маршрута и нарушения (если маршрут недопустим). В Windows без активированного venv используйте `py -3` или `.venv\Scripts\python.exe`.
+
+### Демонстрация алгоритмов (`check_algos.py`)
+
+Скрипт запускает `greedy` и `random_search` на пяти профилях, замеряет время работы и сравнивает маршруты. Без OSRM (Haversine) маршруты и цифры могут отличаться — это нормально:
+
+```bash
+cd backend
+python scripts/check_algos.py                 # OSRM-матрицы из OSRM_MATRICES_DIR (по умолчанию data/matrices)
+python scripts/check_algos.py --no-osrm       # принудительно Haversine
+python scripts/check_algos.py --k-random 100  # число попыток random_search (по умолчанию 200)
+# дополнительные опции: --csv PATH, --matrices-dir PATH
+```
+
+Что показывает вывод:
+
+- **Сводная таблица** `profile | algorithm | n_visited | fitness | feasible | time_min | cost_rub | distance_km | elapsed_sec | route_ids` — по две строки на профиль (greedy и random_search). `n_visited` — число объектов в маршруте, `fitness` — значение целевой функции (больше — лучше), `feasible` — нет ли нарушений ограничений, `time_min` / `cost_rub` / `distance_km` — суммарные время, стоимость и расстояние, `elapsed_sec` — время работы алгоритма, `route_ids` — первые 6 id маршрута (дальше `...(+N)`).
+- **Non-feasible routes** — список недопустимых маршрутов с причинами (например, `time`, `hours:80`). У `random_search` они ожидаемы: baseline не проверяет время, бюджет и часы работы при генерации, а штраф `ConstraintChecker` делает fitness сильно отрицательным.
+- **Per-profile winners** — победитель по fitness в каждом профиле и абсолютная разница `delta`.
+- **Average fitness** — средний fitness по профилям и число побед `greedy`.
+- **Greedy route similarity (Jaccard)** — попарное сходство множеств id greedy-маршрутов `|A∩B| / |A∪B|` для всех пар профилей и минимальное значение. Чем меньше Jaccard, тем сильнее персонализация.
+
+Профили и почему маршруты различаются:
+
+- `balanced_tourist` — сбалансированный автомобильный маршрут (бюджет 5000 ₽, 480 мин, интересы: музеи, древние места, церкви).
+- `budget_tourist` — жёсткий бюджет 1000 ₽ и режим `budget` с интересами к древним местам и курганам: greedy держит стоимость в пределах лимита (около 100 ₽).
+- `express_tourist` — всего 240 мин и режим `express` с интересами к музеям и крепостям: маршрут короче по времени, но плотнее по числу точек.
+- `rainy_family` — дождь, поездка с детьми (`with_children=True`, `accessibility_min=1`, 360 мин): отсекаются объекты без family-friendly/доступности, а погодный коэффициент снижает привлекательность открытых мест — greedy берёт закрытые объекты.
+- `foot_center` — дополнительный пеший профиль (`transport="foot"`, 180 мин, режим `express`): короткий маршрут по центру, даёт наибольший контраст с автомобильными профилями.
+
+Что ожидать (для закоммиченных OSRM-матриц, `seed=42`, `k=200`): все 5 greedy-маршрутов feasible; greedy выигрывает в среднем по fitness с большим отрывом (около `-0.19` против сильно отрицательного значения у `random_search`) и выигрывает в 3 из 5 профилей (на `balanced_tourist` и `budget_tourist` короткий случайный маршрут из 3 объектов может иметь fitness чуть выше — это честное поведение baseline); минимальный Jaccard около `0.44` (порог приёмки — меньше `0.8` хотя бы у одной пары); `budget_tourist` укладывается в 1000 ₽, `express_tourist` — в 240 мин, в `rainy_family` нет объектов с `family_friendly=0`. С `--no-osrm` средний fitness greedy около `-0.19`, `random_search` — порядка тысяч отрицательных, минимальный Jaccard около `0.40`. Скрипт завершается с кодом 0, если не было исключений.
+
+Использование реестра из кода:
+
+```python
+from core.algorithms import get_algorithm
+
+algorithm = get_algorithm("greedy")(seed=42)
+solution = algorithm.solve(problem)
+print(solution.route.attraction_ids, solution.fitness)
+```
 
 Пересборка матриц через OSRM. Сервис OSRM должен быть уже поднят отдельно (например, `start_osrm.bat` из соседней папки `models/`); скрипт не запускает Docker/OSRM, а только делает HTTP-запросы к `OSRM_URL`:
 
