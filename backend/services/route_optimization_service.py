@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import copy
 import logging
+import statistics
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -16,6 +18,8 @@ import config
 from api.schemas import (
     AlgorithmInfo,
     AlgorithmsResponse,
+    ExperimentRequest,
+    ExperimentResponse,
     ReplanRequest,
     RoutePoint,
     RouteRequest,
@@ -195,6 +199,89 @@ class RouteOptimizationService:
             for name in sorted(ALGORITHMS)
         ]
         return AlgorithmsResponse(algorithms=algorithms, available_seeds=[])
+
+    def run_experiment(self, request: ExperimentRequest) -> ExperimentResponse:
+        """Run every requested algorithm across seeds (researcher role only)."""
+        role = str(getattr(config, "APP_ROLE", "researcher")).strip().lower()
+        if role != "researcher":
+            raise SchemaError(
+                "Experiment endpoint is available only for APP_ROLE=researcher",
+                status_code=403,
+            )
+        if request.base is None:
+            raise SchemaError("Field 'base' is required")
+        if not request.algorithms:
+            raise SchemaError("Field 'algorithms' must be a non-empty list")
+        for name in request.algorithms:
+            self._ensure_algorithm(name)
+        if request.seeds:
+            seeds = [int(seed) for seed in request.seeds]
+        else:
+            seeds = [int(request.base.seed) + offset for offset in range(int(request.runs))]
+        if len(seeds) > 50:
+            raise SchemaError("At most 50 runs are allowed")
+
+        results: List[Dict[str, Any]] = []
+        for algorithm_name in request.algorithms:
+            for seed in seeds:
+                run_request = replace(
+                    request.base, algorithm=algorithm_name, seed=seed
+                )
+                response = self._run_solve(
+                    run_request,
+                    start_point=run_request.start_point,
+                    excluded_ids=None,
+                    replan_triggered=False,
+                    replan_reason=None,
+                    meta_extra=None,
+                    record_plan=False,
+                )
+                results.append(
+                    {
+                        "algorithm": algorithm_name,
+                        "seed": seed,
+                        "fitness": float(response.fitness),
+                        "feasible": bool(response.feasible),
+                        "n_visited": int(response.n_visited),
+                        "elapsed_sec": float(response.elapsed_sec),
+                        "iterations": int(response.iterations),
+                    }
+                )
+
+        summary: List[Dict[str, Any]] = []
+        for algorithm_name in request.algorithms:
+            items = [
+                item
+                for item in results
+                if item["algorithm"] == algorithm_name
+            ]
+            count = len(items)
+            fitnesses = [item["fitness"] for item in items]
+            visited_counts = [item["n_visited"] for item in items]
+            elapsed_values = [item["elapsed_sec"] for item in items]
+            feasible_count = sum(1 for item in items if item["feasible"])
+            summary.append(
+                {
+                    "algorithm": algorithm_name,
+                    "mean_fitness": (
+                        statistics.fmean(fitnesses) if fitnesses else 0.0
+                    ),
+                    "std_fitness": (
+                        statistics.pstdev(fitnesses) if fitnesses else 0.0
+                    ),
+                    "best_fitness": max(fitnesses) if fitnesses else 0.0,
+                    "mean_n_visited": (
+                        statistics.fmean(visited_counts) if visited_counts else 0.0
+                    ),
+                    "mean_elapsed_sec": (
+                        statistics.fmean(elapsed_values) if elapsed_values else 0.0
+                    ),
+                    "feasibility_rate": (
+                        feasible_count / count if count else 0.0
+                    ),
+                }
+            )
+        return ExperimentResponse(results=results, summary=summary)
 
     def replan(
         self, request: ReplanRequest, replan_reason: Optional[str] = None

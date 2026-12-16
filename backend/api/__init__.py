@@ -47,6 +47,7 @@ def register_blueprints(app: Flask) -> None:
     from api.attractions import bp as attractions_bp
     from api.civilizations import bp as civilizations_bp
     from api.comments import bp as comments_bp
+    from api.lab import bp as lab_bp
     from api.nearby import bp as nearby_bp
     from api.question import bp as question_bp
     from api.ratings import bp as ratings_bp
@@ -68,6 +69,7 @@ def register_blueprints(app: Flask) -> None:
         question_bp,
         route_generation_bp,
         route_bp,
+        lab_bp,
         static_files_bp,
     ):
         app.register_blueprint(blueprint)
