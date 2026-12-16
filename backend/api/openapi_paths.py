@@ -7,10 +7,14 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
+from api.openapi_route import ROUTE_PATHS
+
 
 def build_paths() -> Dict[str, Dict[str, Any]]:
     """Return all documented OpenAPI paths."""
-    return {}
+    paths: Dict[str, Dict[str, Any]] = {}
+    paths.update(ROUTE_PATHS)
+    return paths
 
 
 __all__ = ["build_paths"]
