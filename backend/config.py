@@ -37,6 +37,14 @@ def _get_int(name: str, default: int) -> int:
         return default
 
 
+def _get_float(name: str, default: float) -> float:
+    """Read a float setting, falling back to ``default`` when malformed."""
+    try:
+        return float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
 def _get_bool(name: str, default: bool = False) -> bool:
     """Read a boolean setting from the environment."""
     return os.getenv(name, str(default)).strip().lower() in {"1", "true", "yes", "on"}
@@ -84,6 +92,23 @@ PROCESSING_STATS_PATH: Path = DATA_DIR / "processing_stats.json"
 # Algorithmic core / OSRM settings.
 OSRM_MATRICES_DIR: Path = _get_path("OSRM_MATRICES_DIR", "data/matrices")
 OSRM_URL: str = _get_str("OSRM_URL", "http://localhost:5000").rstrip("/")
+
+# Route API: roles, weather, traffic and deviation detection.
+APP_ROLE: str = _get_str("APP_ROLE", "researcher").lower()
+WEATHER_API_BASE: str = _get_str(
+    "WEATHER_API_BASE", "https://api.open-meteo.com/v1/forecast"
+)
+WEATHER_CACHE_TTL_SEC: int = max(_get_int("WEATHER_CACHE_TTL_SEC", 7200), 0)
+WEATHER_RAIN_THRESHOLD: float = _get_float("WEATHER_RAIN_THRESHOLD", 0.6)
+TRAFFIC_ENABLED: bool = _get_bool("TRAFFIC_ENABLED", True)
+TRAFFIC_WEEKEND_FACTOR: float = _get_float("TRAFFIC_WEEKEND_FACTOR", 0.9)
+TRAFFIC_OVERRIDE_TTL_MIN: int = max(_get_int("TRAFFIC_OVERRIDE_TTL_MIN", 60), 0)
+TRAFFIC_DEFAULT_FACTOR: float = _get_float("TRAFFIC_DEFAULT_FACTOR", 2.0)
+RAIN_OVERRIDE_TTL_MIN: int = max(_get_int("RAIN_OVERRIDE_TTL_MIN", 60), 0)
+LATE_ARRIVAL_THRESHOLD_MIN: int = max(
+    _get_int("LATE_ARRIVAL_THRESHOLD_MIN", 20), 0
+)
+AUTO_REPLAN_ENABLED: bool = _get_bool("AUTO_REPLAN_ENABLED", True)
 
 # RAG / ML settings.
 GIGACHAT_CREDENTIALS: str = os.getenv("GIGACHAT_CREDENTIALS", "")
