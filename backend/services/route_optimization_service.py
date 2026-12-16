@@ -24,6 +24,7 @@ from api.schemas import (
     ExperimentResponse,
     MarkVisitedRequest,
     MarkVisitedResponse,
+    OverridesResponse,
     ReplanRequest,
     RoutePoint,
     RouteRequest,
@@ -424,6 +425,15 @@ class RouteOptimizationService:
             kind=request.kind,
             expires_at=float(expires_at),
             overrides_active=overrides_active,
+        )
+
+    def overrides_snapshot(self) -> OverridesResponse:
+        """Sweep expired overrides and return active rain/traffic points."""
+        self.overrides.sweep()
+        snapshot = self.overrides.snapshot()
+        return OverridesResponse(
+            rain_points=list(snapshot.get("rain_points", [])),
+            traffic_points=list(snapshot.get("traffic_points", [])),
         )
 
     def replan(

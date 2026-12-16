@@ -78,3 +78,9 @@ def trigger() -> Any:
         logger.exception("Manual trigger failed")
         return jsonify({"error": "Internal server error"}), 500
     return jsonify(to_dict(response))
+
+
+@bp.get("/overrides")
+def overrides() -> Any:
+    response = get_services().route_optimizer.overrides_snapshot()
+    return jsonify(to_dict(response))
