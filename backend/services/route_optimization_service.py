@@ -11,6 +11,7 @@ import copy
 import dataclasses
 import logging
 import statistics
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -28,6 +29,8 @@ from api.schemas import (
     RouteRequest,
     RouteResponse,
     SchemaError,
+    TriggerRequest,
+    TriggerResponse,
 )
 from core.algorithms import ALGORITHMS
 from core.constraints import ConstraintChecker
@@ -373,6 +376,54 @@ class RouteOptimizationService:
             replan_triggered=False,
             replan_reason=replan_reason,
             route=None,
+        )
+
+    def trigger(self, request: TriggerRequest) -> TriggerResponse:
+        """Apply a manual rain/traffic trigger (or log a late report).
+
+        This endpoint never replans automatically: the client calls
+        ``POST /api/route/replan`` separately if a new route is needed.
+        Repeated triggers at the same rounded point overwrite TTL/factor.
+        """
+        lat, lon = float(request.position[0]), float(request.position[1])
+        ttl_min = max(int(request.ttl_min), 0)
+        if request.kind == "rain":
+            self.overrides.set_rain(lat, lon, ttl_min)
+            logger.info(
+                "Manual rain trigger at (%.4f, %.4f), ttl=%d min",
+                lat,
+                lon,
+                ttl_min,
+            )
+        elif request.kind == "traffic":
+            factor = float(request.factor)
+            self.overrides.set_traffic(lat, lon, factor, ttl_min)
+            logger.info(
+                "Manual traffic trigger at (%.4f, %.4f), factor=%.2f, ttl=%d min",
+                lat,
+                lon,
+                factor,
+                ttl_min,
+            )
+        elif request.kind == "late":
+            logger.info(
+                "Manual late report at (%.4f, %.4f), session=%s",
+                lat,
+                lon,
+                request.session_id,
+            )
+        else:
+            raise SchemaError("Field 'kind' must be one of: rain, traffic, late")
+
+        overrides_active = {
+            "rain": bool(self.overrides.get_rain(lat, lon)),
+            "traffic_factor": self.overrides.get_traffic(lat, lon),
+        }
+        expires_at = time.time() + ttl_min * 60.0
+        return TriggerResponse(
+            kind=request.kind,
+            expires_at=float(expires_at),
+            overrides_active=overrides_active,
         )
 
     def replan(

@@ -12,6 +12,7 @@ from api.schemas import (
     parse_mark_visited_request,
     parse_replan_request,
     parse_route_request,
+    parse_trigger_request,
     to_dict,
 )
 from domain.interfaces import DomainError
@@ -62,5 +63,18 @@ def mark_visited() -> Any:
         raise
     except Exception:
         logger.exception("Mark-visited processing failed")
+        return jsonify({"error": "Internal server error"}), 500
+    return jsonify(to_dict(response))
+
+
+@bp.post("/trigger")
+def trigger() -> Any:
+    request = parse_trigger_request(json_body())
+    try:
+        response = get_services().route_optimizer.trigger(request)
+    except DomainError:
+        raise
+    except Exception:
+        logger.exception("Manual trigger failed")
         return jsonify({"error": "Internal server error"}), 500
     return jsonify(to_dict(response))
