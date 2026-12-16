@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import config
 from api.schemas import (
+    ReplanRequest,
     RoutePoint,
     RouteRequest,
     RouteResponse,
@@ -153,6 +154,31 @@ class RouteOptimizationService:
             replan_triggered=False,
             replan_reason=None,
             meta_extra=None,
+            record_plan=True,
+        )
+
+    def replan(
+        self, request: ReplanRequest, replan_reason: Optional[str] = None
+    ) -> RouteResponse:
+        """Rebuild the route from ``current_position`` without ``visited_ids``."""
+        current_position = request.current_position
+        if current_position is None:
+            raise SchemaError("Field 'current_position' is required")
+        start = (float(current_position[0]), float(current_position[1]))
+        visited_ids = [int(value) for value in (request.visited_ids or [])]
+        reason = replan_reason or request.replan_reason or "manual"
+        return self._run_solve(
+            request,
+            start_point=start,
+            excluded_ids=set(visited_ids),
+            replan_triggered=True,
+            replan_reason=reason,
+            meta_extra={
+                "replan": True,
+                "visited_ids": visited_ids,
+                "current_position": [start[0], start[1]],
+                "replan_reason": reason,
+            },
             record_plan=True,
         )
 

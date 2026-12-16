@@ -8,7 +8,7 @@ from typing import Any, Tuple
 from flask import Blueprint, jsonify
 
 from api import get_services, json_body
-from api.schemas import parse_route_request, to_dict
+from api.schemas import parse_replan_request, parse_route_request, to_dict
 from domain.interfaces import DomainError
 
 logger = logging.getLogger(__name__)
@@ -25,5 +25,18 @@ def optimize_route() -> Any:
         raise
     except Exception:
         logger.exception("Route optimization failed")
+        return jsonify({"error": "Internal server error"}), 500
+    return jsonify(to_dict(response))
+
+
+@bp.post("/replan")
+def replan_route() -> Any:
+    request = parse_replan_request(json_body())
+    try:
+        response = get_services().route_optimizer.replan(request)
+    except DomainError:
+        raise
+    except Exception:
+        logger.exception("Route replanning failed")
         return jsonify({"error": "Internal server error"}), 500
     return jsonify(to_dict(response))
