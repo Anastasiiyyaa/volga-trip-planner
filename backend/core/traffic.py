@@ -10,12 +10,13 @@ below are a local heuristic and should be refined with field experiments.
 
 from __future__ import annotations
 
+import copy
 import math
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
-from .graph import haversine_km
+from .graph import TravelGraph, haversine_km
 
 # Empirical Kazan constants: from local specifics; move to config in production.
 KAZAN_CENTER_LAT = 55.7963
@@ -231,3 +232,70 @@ class TrafficOverrides:
     def clear(self) -> None:
         """Drop all overrides (handy for tests and local debugging)."""
         self._items.clear()
+
+
+def apply_traffic(
+    graph: TravelGraph,
+    traffic: TrafficModel,
+    overrides: Optional[TrafficOverrides],
+    start_minute: int,
+    start_weekday: int,
+) -> TravelGraph:
+    """Return a new ``TravelGraph`` with traffic-adjusted durations.
+
+    ``distance`` is a physical road length and never changes. Every edge
+    duration becomes ``base_duration * multiplier`` where the multiplier is
+    ``max(traffic.duration_multiplier(...), overrides at from, overrides at to)``.
+    The same hour ``(start_minute // 60) % 24`` is used for every edge: in this
+    MVP we do not accumulate travel time along the route, which is sufficient
+    for a static pre-trip estimate (a time-dependent variant could advance the
+    clock per edge).
+
+    The input graph is never mutated: the matrices are copied.
+    """
+    hour = (int(start_minute) // 60) % 24
+    weekday = int(start_weekday) % 7
+
+    result = copy.copy(graph)
+    n = graph.n
+    distance = [list(row) for row in graph.distance_matrix]
+    duration = [list(row) for row in graph.duration_matrix]
+
+    coordinates: List[Tuple[float, float]] = []
+    for index in range(n):
+        if graph.start_index is not None and index == graph.start_index:
+            start_lat, start_lon = graph.start_point or (0.0, 0.0)
+            coordinates.append((float(start_lat), float(start_lon)))
+        else:
+            attraction = graph.attractions[index]
+            coordinates.append((float(attraction.lat), float(attraction.lon)))
+
+    override_factors: List[Optional[float]] = []
+    for lat, lon in coordinates:
+        override_factors.append(
+            overrides.get_traffic(lat, lon) if overrides is not None else None
+        )
+
+    for i in range(n):
+        lat_from, lon_from = coordinates[i]
+        for j in range(n):
+            if i == j:
+                continue
+            base = duration[i][j]
+            if base == 0.0:
+                continue
+            lat_to, lon_to = coordinates[j]
+            factor = traffic.duration_multiplier(
+                lat_from, lon_from, lat_to, lon_to, hour, weekday
+            )
+            override_from = override_factors[i]
+            override_to = override_factors[j]
+            if override_from is not None and override_from > factor:
+                factor = override_from
+            if override_to is not None and override_to > factor:
+                factor = override_to
+            duration[i][j] = base * factor
+
+    result.distance_matrix = distance
+    result.duration_matrix = duration
+    return result
