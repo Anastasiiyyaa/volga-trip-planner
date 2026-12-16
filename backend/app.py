@@ -14,6 +14,7 @@ from flask_cors import CORS
 
 import config
 from api import register_blueprints
+from api.docs import register_openapi
 from repositories.faiss_repo import FaissRepository
 from services import ServiceContainer, create_services
 from services.rag_service import RagService
@@ -48,6 +49,7 @@ def create_app() -> Flask:
         app.extensions["rag"] = None
 
     register_blueprints(app)
+    register_openapi(app)
     logger.info("Registered %d URL rules", len(list(app.url_map.iter_rules())))
     return app
 

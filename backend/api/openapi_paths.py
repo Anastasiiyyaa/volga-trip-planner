@@ -1,0 +1,16 @@
+"""OpenAPI 3 path definitions for all Volga Trip Planner HTTP endpoints.
+
+Paths are grouped by domain and aggregated by :func:`build_paths`.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict
+
+
+def build_paths() -> Dict[str, Dict[str, Any]]:
+    """Return all documented OpenAPI paths."""
+    return {}
+
+
+__all__ = ["build_paths"]
