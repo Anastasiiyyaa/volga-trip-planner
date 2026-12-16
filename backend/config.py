@@ -89,6 +89,11 @@ RAW_TXT_DIR: Path = DATA_DIR / "raw_txt"
 PROCESSED_DOCUMENTS_PATH: Path = DATA_DIR / "processed_documents.json"
 PROCESSING_STATS_PATH: Path = DATA_DIR / "processing_stats.json"
 
+# Swagger UI / OpenAPI documentation.
+API_DOCS_ENABLED: bool = _get_bool("API_DOCS_ENABLED", True)
+API_DOCS_PATH: str = _get_str("API_DOCS_PATH", "/api/docs")
+OPENAPI_PATH: str = _get_str("OPENAPI_PATH", "/api/openapi.json")
+
 # Algorithmic core / OSRM settings.
 OSRM_MATRICES_DIR: Path = _get_path("OSRM_MATRICES_DIR", "data/matrices")
 OSRM_URL: str = _get_str("OSRM_URL", "http://localhost:5000").rstrip("/")
