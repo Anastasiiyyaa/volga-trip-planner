@@ -8,7 +8,12 @@ from typing import Any, Tuple
 from flask import Blueprint, jsonify
 
 from api import get_services, json_body
-from api.schemas import parse_replan_request, parse_route_request, to_dict
+from api.schemas import (
+    parse_mark_visited_request,
+    parse_replan_request,
+    parse_route_request,
+    to_dict,
+)
 from domain.interfaces import DomainError
 
 logger = logging.getLogger(__name__)
@@ -45,4 +50,17 @@ def replan_route() -> Any:
 @bp.get("/algorithms")
 def list_algorithms() -> Any:
     response = get_services().route_optimizer.algorithms_info()
+    return jsonify(to_dict(response))
+
+
+@bp.post("/mark-visited")
+def mark_visited() -> Any:
+    request = parse_mark_visited_request(json_body())
+    try:
+        response = get_services().route_optimizer.mark_visited(request)
+    except DomainError:
+        raise
+    except Exception:
+        logger.exception("Mark-visited processing failed")
+        return jsonify({"error": "Internal server error"}), 500
     return jsonify(to_dict(response))

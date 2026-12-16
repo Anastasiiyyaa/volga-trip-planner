@@ -8,6 +8,7 @@ contains no Flask imports; HTTP blueprints translate requests/responses only.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import logging
 import statistics
 from dataclasses import replace
@@ -20,6 +21,8 @@ from api.schemas import (
     AlgorithmsResponse,
     ExperimentRequest,
     ExperimentResponse,
+    MarkVisitedRequest,
+    MarkVisitedResponse,
     ReplanRequest,
     RoutePoint,
     RouteRequest,
@@ -28,6 +31,7 @@ from api.schemas import (
 )
 from core.algorithms import ALGORITHMS
 from core.constraints import ConstraintChecker
+from core.data import load_attractions
 from core.models import Attraction, UserProfile
 from core.objective import ObjectiveFunction
 from core.problem import Problem, build_problem_from_csv
@@ -283,6 +287,94 @@ class RouteOptimizationService:
             )
         return ExperimentResponse(results=results, summary=summary)
 
+    def mark_visited(self, request: MarkVisitedRequest) -> MarkVisitedResponse:
+        """Compare actual arrival with the active plan and replan if late.
+
+        ``deviation = actual_arrival_min - planned_arrival_min``. A replan is
+        triggered only when ``deviation > LATE_ARRIVAL_THRESHOLD_MIN``, the
+        client allows it (``replan_if_late``), ``AUTO_REPLAN_ENABLED`` is true
+        and ``base_request`` was supplied. Early arrival gives a negative
+        deviation and never triggers a replan.
+
+        TODO (future): "slow movement" detection. If the user has not marked
+        any new point for a while and the estimated travel time to the next
+        point has already elapsed by a factor of 1.5, that should also be a
+        trigger. Not implemented in this MVP.
+        """
+        self._ensure_known_attraction(request.attraction_id)
+        plan = self._last_plan
+
+        visited_ids: List[int] = []
+        if plan is not None:
+            for value in plan.get("visited_ids", []) or []:
+                item = int(value)
+                if item not in visited_ids:
+                    visited_ids.append(item)
+        for value in request.visited_ids or []:
+            item = int(value)
+            if item not in visited_ids:
+                visited_ids.append(item)
+        if request.attraction_id not in visited_ids:
+            visited_ids.append(request.attraction_id)
+
+        deviation_min = 0
+        replan_reason: Optional[str] = None
+        if plan is None:
+            replan_reason = "no_plan"
+        else:
+            arrivals = plan.get("arrivals_by_id", {}) or {}
+            planned = arrivals.get(request.attraction_id)
+            if planned is not None:
+                deviation_min = int(request.actual_arrival_time_min) - int(planned)
+
+        threshold = int(getattr(config, "LATE_ARRIVAL_THRESHOLD_MIN", 20))
+        auto_replan_enabled = bool(getattr(config, "AUTO_REPLAN_ENABLED", True))
+        should_replan = (
+            plan is not None
+            and replan_reason is None
+            and request.base_request is not None
+            and bool(request.replan_if_late)
+            and auto_replan_enabled
+            and deviation_min > threshold
+        )
+
+        if should_replan:
+            if request.current_position is None:
+                raise SchemaError(
+                    "Field 'current_position' is required for replan"
+                )
+            assert request.base_request is not None
+            base_values = {
+                item.name: getattr(request.base_request, item.name)
+                for item in dataclasses.fields(RouteRequest)
+            }
+            replan_request = ReplanRequest(
+                **base_values,
+                current_position=request.current_position,
+                visited_ids=visited_ids,
+                replan_reason="time_deviation",
+            )
+            new_route = self.replan(
+                replan_request, replan_reason="time_deviation"
+            )
+            return MarkVisitedResponse(
+                visited_ids=visited_ids,
+                deviation_min=deviation_min,
+                replan_triggered=True,
+                replan_reason="time_deviation",
+                route=new_route,
+            )
+
+        if plan is not None:
+            plan["visited_ids"] = visited_ids
+        return MarkVisitedResponse(
+            visited_ids=visited_ids,
+            deviation_min=deviation_min,
+            replan_triggered=False,
+            replan_reason=replan_reason,
+            route=None,
+        )
+
     def replan(
         self, request: ReplanRequest, replan_reason: Optional[str] = None
     ) -> RouteResponse:
@@ -311,6 +403,13 @@ class RouteOptimizationService:
     # ------------------------------------------------------------------
     # Internal pipeline
     # ------------------------------------------------------------------
+
+    def _ensure_known_attraction(self, attraction_id: int) -> None:
+        if self._known_ids is None:
+            attractions = load_attractions(self.csv_path)
+            self._known_ids = {int(attraction.id) for attraction in attractions}
+        if int(attraction_id) not in self._known_ids:
+            raise SchemaError(f"Unknown attraction_id: {attraction_id}")
 
     def _ensure_algorithm(self, name: str) -> None:
         if name not in ALGORITHMS:
