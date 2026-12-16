@@ -9,7 +9,9 @@ and pairwise Jaccard similarity of the greedy routes.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import sys
+import textwrap
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -24,6 +26,7 @@ from core.problem import Problem, build_problem_from_csv  # noqa: E402
 from utils.logging import configure_logging  # noqa: E402
 
 KAZAN_START_POINT = (55.7963, 49.1088)
+BASE_SEED = 42
 
 CATEGORY_RU = {
     "administrative_building": "административное здание",
@@ -81,10 +84,10 @@ PROFILE_INFO = {
         "выбираются преимущественно закрытые объекты.",
     ),
     "foot_center": (
-        "пеший турист по центру",
-        "короткий пеший маршрут на 180 минут в режиме express: расстояния "
-        "считаются для ходьбы, поэтому маршрут компактный и сильно отличается "
-        "от автомобильных.",
+        "короткий маршрут по центру",
+        "короткий маршрут на 180 минут в режиме express по центру: расстояния "
+        "считаются для выбранного транспорта, поэтому маршрут компактный и "
+        "сильно отличается от длинных маршрутов на целый день.",
     ),
 }
 
@@ -168,7 +171,7 @@ def build_profiles() -> List[Tuple[str, UserProfile]]:
                 budget=3000,
                 time_limit=180,
                 mode="express",
-                transport="foot",
+                transport="car",
                 start_point=KAZAN_START_POINT,
                 interests={
                     "museums": 0.9,
@@ -182,6 +185,17 @@ def build_profiles() -> List[Tuple[str, UserProfile]]:
             ),
         ),
     ]
+
+
+def profile_seed(profile_name: str, base_seed: int = BASE_SEED) -> int:
+    """Deterministic per-profile seed: ``base_seed + hash(profile_name)``.
+
+    The first 8 hex digits of MD5 give a stable 32-bit hash: unlike the
+    built-in ``hash()`` it is not randomised between Python processes, so the
+    demo stays reproducible while every profile gets its own seed.
+    """
+    digest = hashlib.md5(profile_name.encode("utf-8")).hexdigest()[:8]
+    return base_seed + int(digest, 16)
 
 
 def format_violations(violations: Sequence[str]) -> str:
@@ -299,10 +313,11 @@ def format_solution_details(
     feasible_ru = "да" if route.feasible else "нет"
     if route.violations:
         feasible_ru += f" ({format_violations(route.violations)})"
+    seed_text = solution.seed if solution.seed is not None else "-"
     lines = [
         f"  Алгоритм: {algorithm_name} — {algorithm_ru}",
         (
-            f"  Итог: объектов {len(route.attraction_ids)} | "
+            f"  Итог: seed {seed_text} | объектов {len(route.attraction_ids)} | "
             f"fitness {route.fitness:.4f} | допустим: {feasible_ru} | "
             f"время {route.total_time:.1f} мин | "
             f"стоимость {route.total_cost:.0f} ₽ | "
@@ -419,6 +434,114 @@ def jaccard(first: Iterable[int], second: Iterable[int]) -> float:
     return len(set_a & set_b) / len(union)
 
 
+def aggregate_algorithm_stats(
+    profiles: Sequence[Tuple[str, UserProfile]],
+    results: Dict[str, Dict[str, Solution]],
+    profile_limits: Dict[str, float],
+    algorithm_name: str,
+) -> Dict[str, float]:
+    """Feasibility rate and averages over feasible routes for one algorithm."""
+    total_profiles = len(profiles)
+    feasible_pairs = [
+        (profile_name, results[profile_name][algorithm_name])
+        for profile_name, _ in profiles
+        if results[profile_name][algorithm_name].route.feasible
+    ]
+    feasible_count = len(feasible_pairs)
+    stats: Dict[str, float] = {
+        "feasible_count": float(feasible_count),
+        "total_profiles": float(total_profiles),
+        "feasibility_rate": (
+            feasible_count / total_profiles if total_profiles else 0.0
+        ),
+        "avg_n_visited": 0.0,
+        "avg_fitness": 0.0,
+        "avg_time_ratio": 0.0,
+    }
+    if not feasible_pairs:
+        return stats
+    stats["avg_n_visited"] = sum(
+        len(solution.route.attraction_ids) for _, solution in feasible_pairs
+    ) / feasible_count
+    stats["avg_fitness"] = sum(
+        solution.fitness for _, solution in feasible_pairs
+    ) / feasible_count
+    ratios = [
+        solution.route.total_time / profile_limits[profile_name]
+        for profile_name, solution in feasible_pairs
+        if profile_limits.get(profile_name, 0.0) > 0.0
+    ]
+    stats["avg_time_ratio"] = sum(ratios) / len(ratios) if ratios else 0.0
+    return stats
+
+
+def build_conclusion_lines(
+    profiles: Sequence[Tuple[str, UserProfile]],
+    results: Dict[str, Dict[str, Solution]],
+    aggregates: Dict[str, Dict[str, float]],
+) -> List[str]:
+    """Short plain-text interpretation of the comparison."""
+    total = len(profiles)
+    greedy = aggregates["greedy"]
+    random_stats = aggregates["random_search"]
+    greedy_feasible = int(greedy["feasible_count"])
+    greedy_losses = [
+        profile_name
+        for profile_name, _ in profiles
+        if results[profile_name]["random_search"].fitness
+        > results[profile_name]["greedy"].fitness
+    ]
+    sentences: List[str] = []
+    if greedy_feasible == total:
+        sentences.append(
+            f"greedy устойчиво feasible ({greedy_feasible}/{total}) и покрывает "
+            f"в среднем {greedy['avg_n_visited']:.1f} объекта на допустимый "
+            f"маршрут, заполняя около {greedy['avg_time_ratio']:.0%} лимита "
+            "времени (time_ratio)."
+        )
+    else:
+        sentences.append(
+            f"greedy feasible на {greedy_feasible}/{total} профилях и покрывает "
+            f"в среднем {greedy['avg_n_visited']:.1f} объекта на допустимый "
+            f"маршрут, заполняя около {greedy['avg_time_ratio']:.0%} лимита "
+            "времени (time_ratio)."
+        )
+    if greedy_losses:
+        listed = ", ".join(greedy_losses)
+        sentences.append(
+            f"При этом на {len(greedy_losses)}/{total} профилях ({listed}) он "
+            "проигрывает random_search по fitness."
+        )
+    else:
+        sentences.append(
+            f"При этом на всех {total} профилях он выигрывает у random_search "
+            "по fitness."
+        )
+    sentences.append(
+        "Это связано с тем, что greedy оптимизирует локальный критерий "
+        "S/время, а не глобальную F: исчерпывая лимиты времени и бюджета, он "
+        "получает штраф по F̂2 и F̂3."
+    )
+    random_feasible = int(random_stats["feasible_count"])
+    if random_feasible:
+        random_detail = (
+            f"средний fitness по допустимым маршрутам "
+            f"{random_stats['avg_fitness']:.4f}"
+        )
+    else:
+        random_detail = "допустимых маршрутов нет"
+    sentences.append(
+        f"random_search как baseline остаётся feasible только на "
+        f"{random_feasible}/{total} профилях ({random_detail}) и часто "
+        "нарушает время, бюджет или часы работы."
+    )
+    sentences.append(
+        "Вывод: для оптимизации F нужны метаэвристики (SA/GA/ABC), которые "
+        "умеют работать с глобальной целевой функцией."
+    )
+    return textwrap.wrap(" ".join(sentences), width=96)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     configure_logging(config.LOG_LEVEL)
     args = parse_args(argv)
@@ -433,15 +556,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     problems: Dict[str, Problem] = {}
     results: Dict[str, Dict[str, Solution]] = {}
     rows: List[Tuple[str, str, Solution]] = []
+    profile_limits: Dict[str, float] = {
+        name: float(profile.time_limit or 0.0) for name, profile in profiles
+    }
 
     for profile_name, profile in profiles:
         problem = build_problem_from_csv(
             args.csv, profile, matrices_dir=matrices_dir
         )
         problems[profile_name] = problem
+        random_seed = profile_seed(profile_name)
         profile_results = {
-            "greedy": greedy_cls(seed=42).solve(problem),
-            "random_search": random_cls(seed=42, k=args.k_random).solve(problem),
+            "greedy": greedy_cls(seed=BASE_SEED).solve(problem),
+            "random_search": random_cls(seed=random_seed, k=args.k_random).solve(problem),
         }
         results[profile_name] = profile_results
         for algorithm_name in ("greedy", "random_search"):
@@ -452,7 +579,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     lines.append("Algorithm comparison: greedy vs random_search")
     lines.append(
         f"Attractions: {problems[profiles[0][0]].n()} | "
-        f"OSRM matrices used: {has_osrm} | random_search k={args.k_random}"
+        f"OSRM matrices used: {has_osrm} | random_search k={args.k_random} | "
+        f"base seed={BASE_SEED}, random_search seed=base+hash(profile)"
     )
     lines.append(
         "Пояснения на русском: ниже для каждого профиля показаны его параметры, "
@@ -481,19 +609,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     lines.append("=" * 80)
     lines.append("")
     header = (
-        f"{'profile':<18} | {'algorithm':<13} | {'n_visited':>9} | "
+        f"{'profile':<18} | {'algorithm':<13} | {'seed':>10} | {'n_visited':>9} | "
         f"{'fitness':>10} | {'feasible':<8} | {'time_min':>8} | "
-        f"{'cost_rub':>8} | {'distance_km':>11} | {'elapsed_sec':>11} | "
-        "route_ids"
+        f"{'time_ratio':>10} | {'cost_rub':>8} | {'distance_km':>11} | "
+        f"{'elapsed_sec':>11} | route_ids"
     )
     lines.append(header)
     lines.append("-" * len(header))
     for profile_name, algorithm_name, solution in rows:
         route = solution.route
+        time_limit = profile_limits.get(profile_name, 0.0)
+        time_ratio = route.total_time / time_limit if time_limit > 0.0 else 0.0
+        seed_value = solution.seed if solution.seed is not None else "-"
         lines.append(
             f"{profile_name:<18} | {algorithm_name:<13} | "
+            f"{str(seed_value):>10} | "
             f"{len(route.attraction_ids):>9} | {route.fitness:>10.4f} | "
             f"{str(route.feasible):<8} | {route.total_time:>8.1f} | "
+            f"{time_ratio:>10.2f} | "
             f"{route.total_cost:>8.0f} | {route.total_distance_km:>11.1f} | "
             f"{solution.elapsed_sec:>11.4f} | "
             f"{format_route_ids(route.attraction_ids)}"
@@ -542,6 +675,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     lines.append("")
+    lines.append("Агрегаты по алгоритмам (средние по feasible-маршрутам):")
+    agg_header = (
+        f"{'algorithm':<13} | {'feasible':>8} | {'feasibility_rate':>16} | "
+        f"{'avg_n_visited':>13} | {'avg_fitness':>11} | {'avg_time_ratio':>14}"
+    )
+    lines.append(agg_header)
+    lines.append("-" * len(agg_header))
+    aggregates: Dict[str, Dict[str, float]] = {}
+    for algorithm_name in ("greedy", "random_search"):
+        stats = aggregate_algorithm_stats(
+            profiles, results, profile_limits, algorithm_name
+        )
+        aggregates[algorithm_name] = stats
+        if stats["feasible_count"] > 0:
+            avg_n_text = f"{stats['avg_n_visited']:.2f}"
+            avg_fit_text = f"{stats['avg_fitness']:.4f}"
+            avg_ratio_text = f"{stats['avg_time_ratio']:.2f}"
+        else:
+            avg_n_text = avg_fit_text = avg_ratio_text = "n/a"
+        lines.append(
+            f"{algorithm_name:<13} | "
+            f"{int(stats['feasible_count'])}/{int(stats['total_profiles']):<6} | "
+            f"{stats['feasibility_rate']:>16.2f} | "
+            f"{avg_n_text:>13} | "
+            f"{avg_fit_text:>11} | "
+            f"{avg_ratio_text:>14}"
+        )
+
+    lines.append("")
     lines.append("Greedy route similarity (Jaccard, pairwise):")
     min_jaccard: Optional[Tuple[float, str, str]] = None
     for i in range(len(profiles)):
@@ -565,6 +727,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"Minimum Jaccard: {min_jaccard[0]:.4f} "
             f"({min_jaccard[1]} vs {min_jaccard[2]})"
         )
+
+    lines.append("")
+    lines.append("=" * 80)
+    lines.append("ИТОГОВЫЙ ВЫВОД")
+    lines.append("=" * 80)
+    lines.extend(build_conclusion_lines(profiles, results, aggregates))
 
     sys.stdout.write("\n".join(lines) + "\n")
     sys.stdout.flush()

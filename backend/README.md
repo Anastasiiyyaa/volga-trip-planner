@@ -68,8 +68,8 @@ py -3 scripts/check_core.py --no-osrm
 ```
 
 Algorithm demo (`greedy` vs `random_search` across five profiles: `balanced_tourist`,
-`budget_tourist`, `express_tourist`, `rainy_family` and the extra walking profile
-`foot_center`):
+`budget_tourist`, `express_tourist`, `rainy_family` and the extra short centre
+profile `foot_center`):
 
 ```bash
 py -3 scripts/check_algos.py                 # OSRM matrices from OSRM_MATRICES_DIR
@@ -78,20 +78,29 @@ py -3 scripts/check_algos.py --k-random 100  # random_search attempts (default 2
 # also supports --csv PATH and --matrices-dir PATH
 ```
 
-The script prints a summary table (`profile | algorithm | n_visited | fitness |
-feasible | time_min | cost_rub | distance_km | elapsed_sec | route_ids`), lists
+The script first prints detailed Russian explanations for every profile and
+route (objects with names, categories, prices, visit durations, distances and
+travel times between consecutive stops). Then it prints a summary table
+(`profile | algorithm | seed | n_visited | fitness | feasible | time_min |
+time_ratio | cost_rub | distance_km | elapsed_sec | route_ids`), lists
 non-feasible routes with their violations, shows the per-profile winner with the
-fitness delta, the average fitness and greedy win count, and pairwise Jaccard
-similarity of the greedy routes across profiles. Expected with the committed
-OSRM matrices (`seed=42`, `k=200`): every greedy route is feasible, greedy wins
-on average by a wide margin (average fitness about `-0.19` vs strongly negative
-random-search values) and in 3 of 5 profiles (`random_search` may edge out greedy
-on short feasible 3-stop routes for `balanced_tourist`/`budget_tourist`), and
-the minimum Jaccard is around `0.44` (below `0.8`, so personalisation is
-visible). `budget_tourist` stays within 1000 RUB, `express_tourist` within 240
-minutes, and `rainy_family` contains no `family_friendly=0` objects. With
-`--no-osrm` numbers differ (minimum Jaccard around `0.40`). The script exits
-with code 0 unless an exception occurs.
+fitness delta, average fitness, per-algorithm aggregates (`feasibility_rate`,
+`avg_n_visited`, `avg_fitness`, `avg_time_ratio` over feasible routes),
+pairwise Jaccard similarity of the greedy routes and a short plain-text
+conclusion. For `random_search` the seed is `BASE_SEED + hash(profile_name)`
+(stable 32-bit MD5-based hash), and the random subset size is capped by
+`max(1, int(time_limit / 60))` in addition to 10 objects. Expected with the
+committed OSRM matrices (`BASE_SEED=42`, `k=200`): every greedy route is
+feasible (`5/5`), greedy wins on average by a wide margin (average fitness
+about `-0.1874` vs `-535.37` for random_search) and in 4 of 5 profiles
+(`random_search` may edge out greedy on a short feasible 3-stop route for
+`balanced_tourist` and is feasible on 1 of 5 profiles), and the minimum Jaccard
+is `0.4444` (below `0.8`, so personalisation is visible). `budget_tourist` stays
+within 1000 RUB, `express_tourist` within 240 minutes, and `rainy_family`
+contains no `family_friendly=0` objects. With `--no-osrm` numbers differ
+(greedy `5/5`, average fitness `-0.1891` vs `-286.25`, random_search feasible on
+`2/5`, minimum Jaccard `0.4167`). The script exits with code 0 unless an
+exception occurs.
 
 Registry usage:
 

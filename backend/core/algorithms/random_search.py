@@ -16,7 +16,9 @@ class RandomSearch(BaseOptimizer):
 
     Accessibility and family-friendliness are filtered before sampling.
     Working hours, time and budget are left to ``ConstraintChecker`` so the
-    baseline stays simple and honest.
+    baseline stays simple and honest. The subset size is capped by
+    ``max(1, int(time_limit / 60))`` (in addition to the 10-object limit) so
+    short routes do not grab objects from distant regions.
     """
 
     name = "random_search"
@@ -36,13 +38,16 @@ class RandomSearch(BaseOptimizer):
             and (not profile.with_children or attraction.family_friendly)
         ]
 
+        time_limit = max(float(profile.time_limit or 0.0), 0.0)
+        heuristic_cap = max(1, int(time_limit / 60.0))
+
         best_route: Optional[Route] = None
         history: List[float] = []
         for _ in range(self.k):
             if pool:
                 shuffled = list(pool)
                 rng.shuffle(shuffled)
-                upper = min(10, len(shuffled))
+                upper = min(10, len(shuffled), heuristic_cap)
                 lower = min(3, upper)
                 length = rng.randint(lower, upper)
                 candidate_ids = shuffled[:length]
