@@ -6,7 +6,7 @@
 ``--base-url`` те же проверки выполняются по HTTP через стандартную библиотеку
 ``urllib`` против уже запущенного сервера.
 
-Проверки 1–13:
+Проверки 1–16:
   1. /api/route/optimize на пяти профилях (поля RouteResponse, meta, лимиты).
   2. /api/route/algorithms, валидация 400/422 и крайние случаи optimize.
   3. force_rain=true: сравнение clear/rain для rainy_family (K_weather).
@@ -20,6 +20,12 @@
  11. /api/route/trigger traffic/late: пробка, перезапись, traffic_enabled=false.
  12. /api/route/overrides: снимок активных rain/traffic, совместное хранение, TTL=0.
  13. Юнит-проверка TrafficOverrides (core.traffic) без Flask и HTTP.
+ 14. Swagger UI /api/docs (200, text/html) и OpenAPI JSON /api/openapi.json
+     (info.title/version, все пути, обязательные components.schemas, методы и 200).
+ 15. Валидация спецификации через openapi-spec-validator (если установлен;
+     иначе warning и пропуск проверки).
+ 16. Закрытие /api/docs при APP_ROLE=tourist и API_DOCS_ENABLED=false (403/404)
+     при доступном /api/openapi.json (в in-process режиме).
 
 Скрипт печатает таблицу PASS/FAIL и завершается с кодом 0, только если прошли
 все проверки.
@@ -99,6 +105,56 @@ REQUIRED_ROUTE_POINT_KEYS = (
     "S_effective",
     "category",
     "region",
+)
+
+NEW_ROUTE_ENDPOINTS = (
+    ("post", "/api/route/optimize"),
+    ("post", "/api/route/replan"),
+    ("get", "/api/route/algorithms"),
+    ("post", "/api/lab/experiment"),
+    ("post", "/api/route/mark-visited"),
+    ("post", "/api/route/trigger"),
+    ("get", "/api/route/overrides"),
+)
+
+LEGACY_ENDPOINT_PATHS = (
+    "/api/attractions",
+    "/api/attractions/{attr_id}",
+    "/api/routes",
+    "/api/routes/{route_id}",
+    "/api/civilizations",
+    "/api/civilizations/{civ_id}",
+    "/api/regions/{region_id}",
+    "/api/comments",
+    "/api/rate-answer",
+    "/api/audio",
+    "/api/question",
+    "/api/nearby",
+    "/api/generate-route",
+    "/api/status",
+)
+
+REQUIRED_OPENAPI_SCHEMAS = (
+    "RouteRequest",
+    "ReplanRequest",
+    "MarkVisitedRequest",
+    "MarkVisitedResponse",
+    "TriggerRequest",
+    "TriggerResponse",
+    "OverridesResponse",
+    "RoutePoint",
+    "RouteResponse",
+    "AlgorithmInfo",
+    "AlgorithmsResponse",
+    "ExperimentRequest",
+    "ExperimentResponse",
+    "Attraction",
+    "Route",
+    "Civilization",
+    "Region",
+    "Comment",
+    "RatingRequest",
+    "ErrorResponse",
 )
 
 
@@ -249,6 +305,32 @@ class ApiClient:
         except json.JSONDecodeError:
             body = {"raw": raw}
         return status, body
+
+    def get_raw(self, path: str) -> Tuple[int, str, str]:
+        """GET a path and return ``(status, content_type, text)`` for HTML/JSON."""
+        if self.flask_client is not None:
+            response = self.flask_client.get(path)
+            content_type = str(response.headers.get("Content-Type", ""))
+            text = response.get_data(as_text=True)
+            return int(response.status_code), content_type, text
+
+        assert self.base_url is not None
+        url = f"{self.base_url}{path}"
+        request = urllib.request.Request(
+            url, method="GET", headers={"Accept": "*/*"}
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response:
+                status = int(response.status)
+                content_type = str(response.headers.get("Content-Type", ""))
+                text = response.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            status = int(exc.code)
+            content_type = (
+                str(exc.headers.get("Content-Type", "")) if exc.headers else ""
+            )
+            text = exc.read().decode("utf-8", errors="replace")
+        return status, content_type, text
 
     def get(self, path: str) -> Tuple[int, Any]:
         return self.request("GET", path)
@@ -1335,6 +1417,181 @@ def check_13_unit_overrides(ctx: CheckContext) -> str:
     return "TTL=0/sweep/snapshot/coexistence/округление/перезапись/clear OK"
 
 
+def check_14_swagger_docs(ctx: CheckContext) -> str:
+    """14. /api/docs (HTML 200) и /api/openapi.json (пути, методы, схемы)."""
+    docs_status, docs_type, docs_text = ctx.api.get_raw("/api/docs")
+    ensure(
+        docs_status == 200,
+        f"/api/docs: HTTP {docs_status}: {docs_text[:200]}",
+    )
+    ensure(
+        "text/html" in docs_type.lower(),
+        f"/api/docs Content-Type={docs_type!r}, ожидался text/html",
+    )
+    ensure("<html" in docs_text.lower(), "/api/docs: ответ не похож на HTML")
+
+    spec_status, spec_type, spec_text = ctx.api.get_raw("/api/openapi.json")
+    ensure(
+        spec_status == 200,
+        f"/api/openapi.json: HTTP {spec_status}: {spec_text[:200]}",
+    )
+    ensure(
+        "application/json" in spec_type.lower(),
+        f"/api/openapi.json Content-Type={spec_type!r}",
+    )
+    try:
+        spec = json.loads(spec_text)
+    except json.JSONDecodeError as exc:
+        raise AssertionError(f"/api/openapi.json: невалидный JSON: {exc}") from exc
+    ensure(isinstance(spec, dict), "/api/openapi.json: ожидался JSON-объект")
+
+    info = spec.get("info") or {}
+    ensure(
+        info.get("title") == "Volga Trip Planner API",
+        f"info.title={info.get('title')!r}",
+    )
+    ensure(str(info.get("version")) == "1.0.0", f"info.version={info.get('version')!r}")
+    ensure(
+        bool(str(info.get("description") or "").strip()),
+        "info.description пустой",
+    )
+    ensure(
+        str(spec.get("openapi") or "").startswith("3."),
+        f"openapi={spec.get('openapi')!r}",
+    )
+
+    paths = spec.get("paths") or {}
+    ensure(isinstance(paths, dict), "paths не объект")
+    for method, path in NEW_ROUTE_ENDPOINTS:
+        ensure(path in paths, f"в spec нет пути {path}")
+        item = paths[path]
+        ensure(method in item, f"в spec нет {method.upper()} {path}")
+        operation = item[method]
+        ensure(
+            isinstance(operation.get("tags"), list) and operation["tags"],
+            f"{method.upper()} {path}: нет тега",
+        )
+        summary = operation.get("summary")
+        ensure(
+            isinstance(summary, str) and summary.strip(),
+            f"{method.upper()} {path}: нет summary",
+        )
+        description = operation.get("description")
+        ensure(
+            isinstance(description, str) and description.strip(),
+            f"{method.upper()} {path}: нет description",
+        )
+        responses = operation.get("responses") or {}
+        ensure("200" in responses, f"{method.upper()} {path}: нет ответа 200")
+        if method == "post":
+            ensure(
+                isinstance(operation.get("requestBody"), dict),
+                f"POST {path}: нет requestBody",
+            )
+
+    missing_legacy = [path for path in LEGACY_ENDPOINT_PATHS if path not in paths]
+    ensure(not missing_legacy, f"в spec нет старых путей: {missing_legacy}")
+    ensure(
+        len(paths) >= len(NEW_ROUTE_ENDPOINTS) + len(LEGACY_ENDPOINT_PATHS),
+        f"в spec только {len(paths)} путей",
+    )
+
+    schemas = (spec.get("components") or {}).get("schemas") or {}
+    ensure(isinstance(schemas, dict), "components.schemas не объект")
+    missing_schemas = [
+        name for name in REQUIRED_OPENAPI_SCHEMAS if name not in schemas
+    ]
+    ensure(
+        not missing_schemas,
+        f"в components.schemas нет моделей: {missing_schemas}",
+    )
+    return (
+        f"/api/docs 200 text/html; openapi.json: {len(paths)} путей "
+        f"(7 новых + {len(LEGACY_ENDPOINT_PATHS)} старых), "
+        f"{len(schemas)} схем"
+    )
+
+
+def check_15_openapi_validation(ctx: CheckContext) -> str:
+    """15. Валидация OpenAPI через openapi-spec-validator (warning если нет)."""
+    status, spec = ctx.get("/api/openapi.json")
+    ensure(status == 200, f"/api/openapi.json: HTTP {status}: {spec}")
+    ensure(isinstance(spec, dict) and spec, "/api/openapi.json: пустой ответ")
+
+    try:
+        from openapi_spec_validator import validate
+    except ImportError:
+        warning = (
+            "WARNING: пакет openapi-spec-validator не установлен — "
+            "валидация OpenAPI пропущена"
+        )
+        print(warning)
+        return "WARNING: openapi-spec-validator не установлен, проверка пропущена"
+
+    try:
+        validate(spec)
+    except Exception as exc:  # noqa: BLE001 - показываем причину невалидности
+        raise AssertionError(
+            f"OpenAPI не прошёл валидацию: {type(exc).__name__}: {exc}"
+        ) from exc
+    return "OpenAPI 3.0.3 прошёл openapi-spec-validator"
+
+
+def check_16_docs_guard(ctx: CheckContext) -> str:
+    """16. /api/docs закрыт при APP_ROLE=tourist и API_DOCS_ENABLED=false."""
+    import config
+
+    if ctx.services is None:
+        status, ctype, _ = ctx.api.get_raw("/api/docs")
+        ensure(
+            status == 200 and "text/html" in ctype.lower(),
+            f"remote /api/docs: HTTP {status}, Content-Type={ctype!r}",
+        )
+        return "remote: /api/docs 200; APP_ROLE/API_DOCS_ENABLED проверяются только в in-process"
+
+    previous_role = getattr(config, "APP_ROLE", "researcher")
+    previous_enabled = getattr(config, "API_DOCS_ENABLED", True)
+    notes: List[str] = []
+    try:
+        config.APP_ROLE = "tourist"
+        role_status, _, role_text = ctx.api.get_raw("/api/docs")
+        ensure(
+            role_status in (403, 404),
+            f"APP_ROLE=tourist: /api/docs HTTP {role_status}: {role_text[:200]}",
+        )
+        json_status, _ = ctx.get("/api/openapi.json")
+        ensure(
+            json_status == 200,
+            f"APP_ROLE=tourist: /api/openapi.json HTTP {json_status}",
+        )
+        notes.append(f"APP_ROLE=tourist -> /api/docs {role_status}, JSON 200")
+
+        config.APP_ROLE = previous_role
+        config.API_DOCS_ENABLED = False
+        enabled_status, _, enabled_text = ctx.api.get_raw("/api/docs")
+        ensure(
+            enabled_status in (403, 404),
+            f"API_DOCS_ENABLED=false: /api/docs HTTP {enabled_status}: {enabled_text[:200]}",
+        )
+        json_status2, _ = ctx.get("/api/openapi.json")
+        ensure(
+            json_status2 == 200,
+            f"API_DOCS_ENABLED=false: /api/openapi.json HTTP {json_status2}",
+        )
+        notes.append(f"API_DOCS_ENABLED=false -> /api/docs {enabled_status}, JSON 200")
+    finally:
+        config.APP_ROLE = previous_role
+        config.API_DOCS_ENABLED = previous_enabled
+
+    restored_status, restored_type, _ = ctx.api.get_raw("/api/docs")
+    ensure(
+        restored_status == 200 and "text/html" in restored_type.lower(),
+        f"после восстановления настроек /api/docs: HTTP {restored_status}",
+    )
+    notes.append("после восстановления /api/docs снова 200")
+    return "; ".join(notes)
+
+
 CHECKS: List[Tuple[int, str, Callable[[CheckContext], str]]] = [
     (1, "optimize: 5 профилей и поля RouteResponse", check_01_profiles),
     (2, "algorithms, валидация 400/422 и крайние случаи", check_02_algorithms_and_validation),
@@ -1349,6 +1606,9 @@ CHECKS: List[Tuple[int, str, Callable[[CheckContext], str]]] = [
     (11, "trigger traffic/late + traffic_enabled=false", check_11_traffic_trigger),
     (12, "overrides: снимок rain/traffic и TTL=0", check_12_overrides_snapshot),
     (13, "unit TrafficOverrides без Flask", check_13_unit_overrides),
+    (14, "swagger: /api/docs и /api/openapi.json (пути, схемы)", check_14_swagger_docs),
+    (15, "swagger: валидация OpenAPI (openapi-spec-validator)", check_15_openapi_validation),
+    (16, "swagger: закрытие docs при tourist / API_DOCS_ENABLED=false", check_16_docs_guard),
 ]
 
 
@@ -1368,7 +1628,7 @@ def _print_table(results: List[Tuple[int, str, str, float, str]]) -> None:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Проверка HTTP API этапа C (13 проверок, PASS/FAIL таблица)."
+        description="Проверка HTTP API этапа C и Swagger/OpenAPI (16 проверок, PASS/FAIL таблица)."
     )
     parser.add_argument(
         "--base-url",
