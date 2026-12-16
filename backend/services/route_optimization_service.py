@@ -1,0 +1,448 @@
+"""Route optimisation application service.
+
+Wires the isolated algorithmic core (``core/``) with weather lookup, traffic
+overrides, the active route plan and HTTP-facing response schemas. This module
+contains no Flask imports; HTTP blueprints translate requests/responses only.
+"""
+
+from __future__ import annotations
+
+import copy
+import logging
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+import config
+from api.schemas import (
+    RoutePoint,
+    RouteRequest,
+    RouteResponse,
+    SchemaError,
+)
+from core.algorithms import ALGORITHMS
+from core.constraints import ConstraintChecker
+from core.models import Attraction, UserProfile
+from core.objective import ObjectiveFunction
+from core.problem import Problem, build_problem_from_csv
+from core.route_evaluator import RouteEvaluator
+from core.traffic import TrafficModel, TrafficOverrides, apply_traffic
+from core.utility import UtilityCalculator
+from services.weather_service import WeatherService
+
+logger = logging.getLogger(__name__)
+
+ALLOWED_WEATHER_STATUSES = {"clear", "rain", "unknown"}
+
+
+def _format_clock(minutes: float) -> str:
+    total = int(round(float(minutes))) % 1440
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def _visit_duration(mode: str, attraction: Attraction) -> float:
+    if str(mode).strip().lower() == "express":
+        return float(attraction.min_time)
+    return (float(attraction.min_time) + float(attraction.max_time)) / 2.0
+
+
+def _scale_graph_durations(graph: Any, factor: float) -> Any:
+    """Return a copy of ``graph`` with every off-diagonal duration scaled."""
+    scaled = copy.copy(graph)
+    scaled.distance_matrix = [list(row) for row in graph.distance_matrix]
+    duration: List[List[float]] = []
+    for i, row in enumerate(graph.duration_matrix):
+        duration.append(
+            [0.0 if i == j else float(value) * factor for j, value in enumerate(row)]
+        )
+    scaled.duration_matrix = duration
+    return scaled
+
+
+def _subset_graph(graph: Any, keep_indices: List[int]) -> Any:
+    """Extract a subgraph over ``keep_indices`` plus the start vertex (if any)."""
+    subset_attractions = [graph.attractions[index] for index in keep_indices]
+    order = list(keep_indices)
+    has_start = graph.start_index is not None
+    if has_start:
+        order.append(graph.start_index)
+
+    distance = [
+        [float(graph.distance_matrix[src][dst]) for dst in order] for src in order
+    ]
+    duration = [
+        [float(graph.duration_matrix[src][dst]) for dst in order] for src in order
+    ]
+
+    subset = copy.copy(graph)
+    subset.attractions = subset_attractions
+    subset._id_to_index = {
+        attraction.id: index for index, attraction in enumerate(subset_attractions)
+    }
+    subset.start_index = len(keep_indices) if has_start else None
+    subset.distance_matrix = distance
+    subset.duration_matrix = duration
+    return subset
+
+
+def _build_problem(
+    graph: Any,
+    attractions: List[Attraction],
+    profile: UserProfile,
+    strict_hours: bool = False,
+) -> Problem:
+    utility = UtilityCalculator(attractions, profile)
+    objective = ObjectiveFunction(profile, utility, graph, attractions)
+    checker = ConstraintChecker(
+        profile, graph, attractions, utility, objective, strict_hours=strict_hours
+    )
+    evaluator = RouteEvaluator(objective, checker, graph, attractions)
+    return Problem(
+        graph=graph,
+        profile=profile,
+        attractions=attractions,
+        utility=utility,
+        objective=objective,
+        checker=checker,
+        evaluator=evaluator,
+    )
+
+
+class RouteOptimizationService:
+    """Optimise, replan and track route sessions with weather and traffic."""
+
+    def __init__(
+        self,
+        overrides: TrafficOverrides,
+        weather: WeatherService,
+        traffic_model: Optional[TrafficModel] = None,
+        csv_path: Optional[Any] = None,
+        matrices_dir: Optional[Any] = None,
+    ) -> None:
+        self.overrides: TrafficOverrides = overrides
+        self.weather: WeatherService = weather
+        self.traffic_model: TrafficModel = traffic_model or TrafficModel(
+            weekend_factor=float(getattr(config, "TRAFFIC_WEEKEND_FACTOR", 0.9))
+        )
+        self.csv_path: Path = Path(
+            csv_path
+            if csv_path is not None
+            else getattr(config, "ATTRACTIONS_CSV", "data/attractions.csv")
+        )
+        self.matrices_dir: Optional[Path] = (
+            Path(
+                matrices_dir
+                if matrices_dir is not None
+                else getattr(config, "OSRM_MATRICES_DIR", "data/matrices")
+            )
+            if (matrices_dir is not None or getattr(config, "OSRM_MATRICES_DIR", None) is not None)
+            else None
+        )
+        self._known_ids: Optional[Set[int]] = None
+        self._last_plan: Optional[Dict[str, Any]] = None
+
+    # ------------------------------------------------------------------
+    # Public operations
+    # ------------------------------------------------------------------
+
+    def optimize(self, request: RouteRequest) -> RouteResponse:
+        """Run one optimisation for ``request`` and remember the plan."""
+        return self._run_solve(
+            request,
+            start_point=request.start_point,
+            excluded_ids=None,
+            replan_triggered=False,
+            replan_reason=None,
+            meta_extra=None,
+            record_plan=True,
+        )
+
+    # ------------------------------------------------------------------
+    # Internal pipeline
+    # ------------------------------------------------------------------
+
+    def _ensure_algorithm(self, name: str) -> None:
+        if name not in ALGORITHMS:
+            available = sorted(ALGORITHMS)
+            raise SchemaError(
+                f"Unknown algorithm: {name}. Available: {', '.join(available)}",
+                status_code=422,
+                extra={
+                    "available": available,
+                    "available_algorithms": available,
+                },
+            )
+
+    def _resolve_weather(
+        self,
+        request: RouteRequest,
+        start_point: Optional[Tuple[float, float]],
+    ) -> str:
+        if request.force_rain:
+            if start_point is None:
+                raise SchemaError("force_rain=true requires start_point")
+            ttl = (
+                int(request.rain_ttl_min)
+                if request.rain_ttl_min is not None
+                else int(getattr(config, "RAIN_OVERRIDE_TTL_MIN", 60))
+            )
+            self.overrides.set_rain(start_point[0], start_point[1], ttl)
+            return "rain"
+        if request.weather_override:
+            status = str(request.weather_override).strip().lower()
+            return status if status in ALLOWED_WEATHER_STATUSES else "unknown"
+        if start_point is not None:
+            status = str(
+                self.weather.get_weather(start_point[0], start_point[1]) or "unknown"
+            ).strip().lower()
+            return status if status in ALLOWED_WEATHER_STATUSES else "unknown"
+        return "clear"
+
+    def _run_solve(
+        self,
+        request: RouteRequest,
+        *,
+        start_point: Optional[Tuple[float, float]],
+        excluded_ids: Optional[Set[int]],
+        replan_triggered: bool,
+        replan_reason: Optional[str],
+        meta_extra: Optional[Dict[str, Any]],
+        record_plan: bool,
+    ) -> RouteResponse:
+        self._ensure_algorithm(request.algorithm)
+        algorithm_name = request.algorithm
+
+        weather = self._resolve_weather(request, start_point)
+
+        profile = UserProfile(
+            budget=float(request.budget),
+            time_limit=float(request.time_limit),
+            transport=request.transport,
+            mode=request.mode,
+            start_point=start_point,
+            interests=dict(request.preferences or {}),
+            with_children=bool(request.with_children),
+            accessibility_min=int(request.accessibility_min),
+            current_season=request.current_season,
+            weather=weather,
+            start_time=int(request.start_time),
+            start_weekday=int(request.start_weekday),
+        )
+
+        base_problem = build_problem_from_csv(
+            self.csv_path, profile, matrices_dir=self.matrices_dir
+        )
+        base_graph = base_problem.graph
+
+        # Manual traffic trigger ("traffic jam here").
+        if request.force_traffic:
+            if start_point is None:
+                raise SchemaError("force_traffic=true requires start_point")
+            factor = float(
+                request.traffic_factor
+                if request.traffic_factor is not None
+                else getattr(config, "TRAFFIC_DEFAULT_FACTOR", 2.0)
+            )
+            ttl = (
+                int(request.traffic_ttl_min)
+                if request.traffic_ttl_min is not None
+                else int(getattr(config, "TRAFFIC_OVERRIDE_TTL_MIN", 60))
+            )
+            self.overrides.set_traffic(start_point[0], start_point[1], factor, ttl)
+
+        if start_point is not None:
+            rain_override_active = bool(
+                self.overrides.get_rain(start_point[0], start_point[1])
+            )
+            traffic_override_factor = self.overrides.get_traffic(
+                start_point[0], start_point[1]
+            )
+        else:
+            rain_override_active = False
+            traffic_override_factor = None
+
+        traffic_enabled = bool(request.traffic_enabled)
+        traffic_applied = False
+        effective_graph = base_graph
+        if traffic_enabled:
+            effective_graph = apply_traffic(
+                base_graph,
+                self.traffic_model,
+                self.overrides,
+                profile.start_time,
+                profile.start_weekday,
+            )
+            if request.traffic_override is not None:
+                effective_graph = _scale_graph_durations(
+                    effective_graph, float(request.traffic_override)
+                )
+            traffic_applied = True
+
+        traffic_override_disabled = False
+        if not traffic_enabled:
+            has_any_traffic_override = bool(
+                self.overrides.snapshot().get("traffic_points")
+            )
+            if (
+                traffic_override_factor is not None
+                or has_any_traffic_override
+                or request.traffic_override is not None
+            ):
+                traffic_override_disabled = True
+
+        full_problem = (
+            _build_problem(
+                effective_graph,
+                base_problem.attractions,
+                profile,
+                strict_hours=base_problem.checker.strict_hours,
+            )
+            if traffic_applied
+            else base_problem
+        )
+
+        # Replan: exclude visited attractions from the solver graph/problem.
+        if excluded_ids:
+            keep_indices = [
+                index
+                for index, attraction in enumerate(base_problem.attractions)
+                if attraction.id not in excluded_ids
+            ]
+            solver_graph = _subset_graph(effective_graph, keep_indices)
+            solver_attractions = [
+                base_problem.attractions[index] for index in keep_indices
+            ]
+            solver_problem = _build_problem(
+                solver_graph,
+                solver_attractions,
+                profile,
+                strict_hours=base_problem.checker.strict_hours,
+            )
+        else:
+            solver_problem = full_problem
+
+        optimizer_cls = ALGORITHMS[algorithm_name]
+        optimizer = optimizer_cls(seed=int(request.seed))
+        solution = optimizer.solve(solver_problem)
+
+        route_ids = list(solution.route.attraction_ids)
+        route_points: List[RoutePoint] = []
+        arrivals_by_id: Dict[int, int] = {}
+        attractions_by_id = {
+            attraction.id: attraction for attraction in base_problem.attractions
+        }
+        utility_full = base_problem.utility
+        base_index = {
+            attraction.id: index
+            for index, attraction in enumerate(base_problem.attractions)
+        }
+
+        previous_index = base_graph.start_index
+        cumulative = 0.0
+        multiplier_ratios: List[float] = []
+        for attraction_id in route_ids:
+            index = base_index[attraction_id]
+            attraction = attractions_by_id[attraction_id]
+            if previous_index is not None:
+                leg_distance = base_graph.distance(previous_index, index)
+                leg_duration = base_graph.duration(previous_index, index)
+                leg_duration_effective = effective_graph.duration(
+                    previous_index, index
+                )
+            else:
+                leg_distance = 0.0
+                leg_duration = 0.0
+                leg_duration_effective = 0.0
+            if leg_duration > 1e-9:
+                multiplier_ratios.append(leg_duration_effective / leg_duration)
+            visit_duration = _visit_duration(profile.mode, attraction)
+
+            cumulative += leg_duration_effective
+            arrival_time = int(round(cumulative))
+            arrivals_by_id[attraction_id] = arrival_time
+            route_points.append(
+                RoutePoint(
+                    attraction_id=attraction_id,
+                    name=attraction.name,
+                    arrival_time=arrival_time,
+                    arrival_clock=_format_clock(profile.start_time + arrival_time),
+                    visit_duration_min=visit_duration,
+                    cost_rub=float(attraction.price_rub),
+                    leg_distance_km=float(leg_distance),
+                    leg_duration_min=float(leg_duration),
+                    leg_duration_effective_min=float(leg_duration_effective),
+                    S_effective=float(utility_full.s(index)),
+                    category=attraction.category,
+                    region=attraction.region,
+                )
+            )
+            cumulative += visit_duration
+            previous_index = index
+
+        avg_multiplier = (
+            sum(multiplier_ratios) / len(multiplier_ratios)
+            if multiplier_ratios
+            else 1.0
+        )
+
+        meta: Dict[str, Any] = dict(solution.meta or {})
+        meta.update(
+            {
+                "algorithm": algorithm_name,
+                "elapsed_sec": float(solution.elapsed_sec),
+                "iterations": int(solution.iterations),
+                "seed": int(request.seed),
+                "traffic_enabled": traffic_enabled,
+                "traffic_multiplier": float(avg_multiplier),
+                "weather": weather,
+            }
+        )
+        if meta_extra:
+            meta.update(meta_extra)
+        if traffic_override_disabled:
+            meta["traffic_override_disabled"] = True
+
+        response_algorithm = str(solution.algorithm or algorithm_name)
+        response = RouteResponse(
+            route=route_points,
+            n_visited=len(route_ids),
+            total_utility=float(solution.route.total_utility),
+            total_time_min=float(solution.route.total_time),
+            total_time_limit_min=int(profile.time_limit),
+            total_cost_rub=float(solution.route.total_cost),
+            total_budget_rub=float(profile.budget),
+            total_distance_km=float(solution.route.total_distance_km),
+            feasible=bool(solution.route.feasible),
+            violations=list(solution.route.violations),
+            fitness=float(solution.fitness),
+            algorithm=response_algorithm,
+            elapsed_sec=float(solution.elapsed_sec),
+            iterations=int(solution.iterations),
+            history=[float(value) for value in solution.history],
+            weather=weather,
+            traffic_applied=traffic_applied,
+            replan_triggered=replan_triggered,
+            replan_reason=replan_reason,
+            overrides_active={
+                "rain": rain_override_active,
+                "traffic_factor": traffic_override_factor,
+            },
+            meta=meta,
+        )
+
+        if record_plan:
+            plan_visited = (
+                list(meta_extra.get("visited_ids", []))
+                if meta_extra and "visited_ids" in meta_extra
+                else []
+            )
+            self._last_plan = {
+                "arrivals_by_id": arrivals_by_id,
+                "route_ids": route_ids,
+                "request": request,
+                "visited_ids": plan_visited,
+                "weather": weather,
+            }
+        return response
+
+
+__all__ = ["RouteOptimizationService"]

@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, Optional, Tuple, cast
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple, cast
 
 from flask import Flask, Response, current_app, jsonify, request
 
 from domain.interfaces import DomainError
-from services import ServiceContainer
+
+if TYPE_CHECKING:  # pragma: no cover - avoids a circular import at runtime
+    from services import ServiceContainer
 
 logger = logging.getLogger(__name__)
 
 
-def get_services() -> ServiceContainer:
+def get_services() -> "ServiceContainer":
     """Return the service container injected by ``create_app``."""
-    return cast(ServiceContainer, current_app.extensions["services"])
+    return cast("ServiceContainer", current_app.extensions["services"])
 
 
 def get_rag() -> Optional[Any]:
@@ -32,7 +34,11 @@ def json_body() -> Dict[str, Any]:
 def _handle_domain_error(error: DomainError) -> Tuple[Response, int]:
     """Translate domain errors into the reference JSON error contract."""
     logger.info("Domain error (%d): %s", error.status_code, error)
-    return jsonify({"error": str(error)}), error.status_code
+    payload: Dict[str, Any] = {"error": str(error)}
+    extra = getattr(error, "extra", None)
+    if isinstance(extra, dict):
+        payload.update(extra)
+    return jsonify(payload), error.status_code
 
 
 def register_blueprints(app: Flask) -> None:
@@ -45,6 +51,7 @@ def register_blueprints(app: Flask) -> None:
     from api.question import bp as question_bp
     from api.ratings import bp as ratings_bp
     from api.regions import bp as regions_bp
+    from api.route import bp as route_bp
     from api.route_generation import bp as route_generation_bp
     from api.routes import bp as routes_bp
     from api.static_files import bp as static_files_bp
@@ -60,6 +67,7 @@ def register_blueprints(app: Flask) -> None:
         nearby_bp,
         question_bp,
         route_generation_bp,
+        route_bp,
         static_files_bp,
     ):
         app.register_blueprint(blueprint)
