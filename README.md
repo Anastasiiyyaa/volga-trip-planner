@@ -35,6 +35,9 @@
 | `RAIN_OVERRIDE_TTL_MIN` | TTL ручного триггера «дождь» по умолчанию, мин | `60` |
 | `LATE_ARRIVAL_THRESHOLD_MIN` | допустимое опоздание при `mark-visited` без перестроения, мин | `20` |
 | `AUTO_REPLAN_ENABLED` | автоматически перестраивать маршрут при опоздании (если клиент разрешил) | `true` |
+| `API_DOCS_ENABLED` | включает Swagger UI `/api/docs` (OpenAPI JSON остаётся доступным); выключать в production | `true` |
+| `API_DOCS_PATH` | путь к Swagger UI | `/api/docs` |
+| `OPENAPI_PATH` | путь к OpenAPI JSON | `/api/openapi.json` |
 | `BOT_TOKEN` | токен устаревшего эталонного бота | пусто |
 
 > Старые ключи GigaChat и токен бота были скомпрометированы: отзовите их в личном кабинете и используйте только новые значения через окружение. В коде и в `.env.example` реальных секретов нет.
@@ -181,6 +184,42 @@ python scripts/build_osrm_matrices.py --csv data/attractions.csv --out-dir data/
 ## API
 
 Контракт сохранён полностью: `/api/attractions`, `/api/attractions/<id>`, `/api/routes`, `/api/routes/<id>`, `/api/civilizations`, `/api/civilizations/<id>`, `/api/regions/<id>`, `/api/audio`, `/api/nearby`, `/api/question`, `/api/comments`, `/api/rate-answer`, `/api/generate-route`, `/api/status`, а также раздача файлов `/images/...`, `/audio/...`, `/uploads/comments/...`.
+
+## Swagger UI и OpenAPI (этап C.2)
+
+Документация API собирается из описаний в `backend/api/` (OpenAPI 3.0.3):
+
+- **Swagger UI**: <http://localhost:5000/api/docs>
+- **OpenAPI JSON**: <http://localhost:5000/api/openapi.json>
+
+Выбран минимальный вариант — **Flasgger 0.9.7.1** (`backend/api/docs.py`): в проекте `api/schemas.py` — обычные dataclass'ы с ручными валидаторами, поэтому перевод на Pydantic/spectree или flask-smorest потребовал бы рефакторинга blueprints и контрактов. Flasgger не трогает существующие роуты: пути лежат по модулям (`openapi_route.py`, `openapi_lab.py`, `openapi_legacy.py`, агрегатор `openapi_paths.py`), а все модели — в `openapi_components.py` (`components.schemas`).
+
+В Swagger UI видны теги и группы эндпоинтов:
+
+- `route` — `POST /api/route/optimize`, `/replan`, `/mark-visited`, `/trigger`, `GET /api/route/algorithms`, `/overrides`;
+- `lab` — `POST /api/lab/experiment` (роль `researcher`);
+- `attractions` — `GET /api/attractions`, `GET /api/attractions/{attr_id}`, `POST /api/nearby`;
+- `routes` — `GET /api/routes`, `GET /api/routes/{route_id}`, `POST /api/generate-route`;
+- `civilizations` — `GET /api/civilizations`, `GET /api/civilizations/{civ_id}`;
+- `regions` — `GET /api/regions/{region_id}`;
+- `comments` — `GET/POST /api/comments`;
+- `ratings` — `POST /api/rate-answer`;
+- `audio` — `POST /api/audio`;
+- `rag` — `POST /api/question`;
+- `system` — `GET /api/status`.
+
+В `components.schemas` зарегистрированы `RouteRequest`, `ReplanRequest`, `MarkVisitedRequest`, `MarkVisitedResponse`, `TriggerRequest`, `TriggerResponse`, `OverridesResponse`, `RoutePoint`, `RouteResponse`, `AlgorithmInfo`, `AlgorithmsResponse`, `ExperimentRequest`, `ExperimentResponse`, `Attraction`, `Route`, `Civilization`, `Region`, `Comment`, `RatingRequest`, `ErrorResponse` и вспомогательные схемы; у каждой есть описание, `required` и примеры. Примеры не содержат секретов и локальных URL.
+
+Как попробовать `optimize` прямо из UI: откройте `/api/docs` → тег **route** → `POST /api/route/optimize` → **Try it out** → подставленное тело с `"mode": "balanced"`, `"algorithm": "greedy"`, `"seed": 42` → **Execute**. Ответ `200` содержит `RouteResponse` (`route`, `fitness`, `feasible`, `meta`); при `"budget": -1` вернётся `400`, при `"algorithm": "nope"` — `422` со списком доступных алгоритмов.
+
+Доступ к Swagger UI ограничен: он открывается только при `APP_ROLE=researcher` (значение по умолчанию; если роль не задана, docs доступны) или `APP_ROLE=dev`; при `APP_ROLE=tourist` или `API_DOCS_ENABLED=false` `before_request` возвращает `403` (`{"error": "API documentation is disabled"}`). `GET /api/openapi.json` остаётся доступным всегда — для генерации SDK. В production выключите UI одним из способов:
+
+```bash
+APP_ROLE=tourist          # или
+API_DOCS_ENABLED=false
+```
+
+Переменные `API_DOCS_ENABLED=true`, `API_DOCS_PATH=/api/docs`, `OPENAPI_PATH=/api/openapi.json` добавлены в `backend/config.py` и `backend/.env.example`.
 
 ## HTTP API маршрутов, погоды и пробок (этап C)
 
@@ -421,8 +460,8 @@ python scripts/test_api.py                                   # Flask test client
 python scripts/test_api.py --base-url http://127.0.0.1:5000  # те же проверки против запущенного сервера
 ```
 
-В режиме по умолчанию скрипт создаёт приложение через `create_app()`, подменяет `_fetch_open_meteo` детерминированной ясной погодой и сам очищает override'ы/кэш. При `--base-url` запросы идут по HTTP через `urllib`; очистка override'ов делается триггерами с `ttl_min: 0`, а проверки, требующие доступа к внутренним объектам (роль `tourist`, `no_plan`, сетевая ошибка погоды), выполняются только в режиме test client. Профили передают `weather_override`, чтобы результат не зависел от сети.
+В режиме по умолчанию скрипт создаёт приложение через `create_app()`, подменяет `_fetch_open_meteo` детерминированной ясной погодой и сам очищает override'ы/кэш. При `--base-url` запросы идут по HTTP через `urllib`; очистка override'ов делается триггерами с `ttl_min: 0`, а проверки, требующие доступа к внутренним объектам (роль `tourist`, `no_plan`, сетевая ошибка погоды, переключение `API_DOCS_ENABLED`), выполняются только в режиме test client. Профили передают `weather_override`, чтобы результат не зависел от сети.
 
-Скрипт выполняет 13 проверок: (1) optimize на пяти профилях и поля `RouteResponse`/`meta`; (2) `/algorithms`, `400/422`, `budget=0`, `time_limit=1`, `unknown weather = clear` и сетевая ошибка → `unknown`; (3) `force_rain` и сравнение `clear/rain` по `K_weather`; (4) утренний час > обеденного в ядре и `traffic_enabled=false` как baseline; (5) replan без посещённых и с первым плечом от `current_position`; (6) lab experiment, summary, ошибки и роль; (7–9) `mark-visited`: `+5` без перестроения, `+25` → `time_deviation`, `replan_if_late=false`, раннее прибытие, `no_plan`, `400`; (10) дождевой триггер без авто-реплана; (11) триггеры `traffic`/`late` и `traffic_enabled=false`; (12) снимок `/overrides` и TTL=0; (13) юнит-проверка `TrafficOverrides` без Flask.
+Скрипт выполняет 16 проверок: (1) optimize на пяти профилях и поля `RouteResponse`/`meta`; (2) `/algorithms`, `400/422`, `budget=0`, `time_limit=1`, `unknown weather = clear` и сетевая ошибка → `unknown`; (3) `force_rain` и сравнение `clear/rain` по `K_weather`; (4) утренний час > обеденного в ядре и `traffic_enabled=false` как baseline; (5) replan без посещённых и с первым плечом от `current_position`; (6) lab experiment, summary, ошибки и роль; (7–9) `mark-visited`: `+5` без перестроения, `+25` → `time_deviation`, `replan_if_late=false`, раннее прибытие, `no_plan`, `400`; (10) дождевой триггер без авто-реплана; (11) триггеры `traffic`/`late` и `traffic_enabled=false`; (12) снимок `/overrides` и TTL=0; (13) юнит-проверка `TrafficOverrides` без Flask; (14) `/api/docs` отдаёт `200 text/html`, а `/api/openapi.json` — валидный JSON с `info.title = Volga Trip Planner API`, всеми 7 новыми и 14 старыми путями, методами и ответами `200`, а также обязательными `components.schemas`; (15) валидация спецификации через `openapi-spec-validator` (если пакет не установлен — печатается warning и проверка пропускается); (16) при `APP_ROLE=tourist` и `API_DOCS_ENABLED=false` `/api/docs` возвращает `403`, а `/api/openapi.json` остаётся `200`.
 
-В конце печатается таблица `№ | Проверка | Статус | Время | Детали` и итог `Итого: 13/13 проверок пройдено, FAIL: 0`; код возврата `0` только если прошли все проверки.
+В конце печатается таблица `№ | Проверка | Статус | Время | Детали` и итог `Итого: 16/16 проверок пройдено, FAIL: 0`; код возврата `0` только если прошли все проверки.

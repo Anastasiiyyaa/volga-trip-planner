@@ -29,14 +29,19 @@ Clean-architecture Flask backend. The HTTP contract mirrors the original
 - `api/schemas.py` — request parsing/validation and response dataclasses for
   `/api/route/*` and `/api/lab/experiment`. `api/route.py` and `api/lab.py` are
   thin blueprints.
+- `api/docs.py` — Flasgger/OpenAPI 3.0.3 setup: Swagger UI at `/api/docs`,
+  spec JSON at `/api/openapi.json`, role/toggle guard (`before_request`).
+  Path definitions live in `api/openapi_route.py`, `api/openapi_lab.py`,
+  `api/openapi_legacy.py` (aggregated by `api/openapi_paths.py`), and
+  `components.schemas` models in `api/openapi_components.py`.
 - `scripts/build_faiss_index.py` — CLI for rebuilding the index.
 - `scripts/build_osrm_matrices.py` — CLI for building OSRM matrices via an
   already running OSRM server.
 - `scripts/check_core.py` — manual smoke test for `core/` (naive route).
 - `scripts/check_algos.py` — demo comparing `greedy` and `random_search` on
   several user profiles.
-- `scripts/test_api.py` — integration checks 1–13 for the Stage C HTTP API
-  (`PASS/FAIL` table, exit code 0 only when all checks pass).
+- `scripts/test_api.py` — integration checks 1–16 for the Stage C HTTP API and
+  Swagger/OpenAPI (`PASS/FAIL` table, exit code 0 only when all checks pass).
 - `data/`, `static/images`, `static/audio`, `uploads/comments`, `faiss_index/` —
   copied assets. `notebooks/rag.ipynb` is research-only and never imported.
 
@@ -371,7 +376,7 @@ itself. With `--base-url` it talks HTTP via `urllib`; overrides are reset by
 `no_plan`, weather network failure) run only in test-client mode. Profiles pass
 `weather_override` so results do not depend on the network.
 
-The 13 checks are: (1) optimize on five profiles and `RouteResponse`/`meta`
+The 16 checks are: (1) optimize on five profiles and `RouteResponse`/`meta`
 fields; (2) `/algorithms`, `400/422`, `budget=0`, `time_limit=1`,
 `unknown weather = clear` and network failure → `unknown`; (3) `force_rain`
 and `clear/rain` comparison via `K_weather`; (4) core morning > lunch time and
@@ -381,6 +386,69 @@ from `current_position`; (6) lab experiment, summary, errors and role; (7–9)
 `replan_if_late=false`, early arrival, `no_plan`, `400`; (10) rain trigger
 without auto-replan; (11) `traffic`/`late` triggers and `traffic_enabled=false`;
 (12) `/overrides` snapshot and TTL=0; (13) unit check of `TrafficOverrides`
-without Flask. A `№ | Проверка | Статус | Время | Детали` table and
-`Итого: 13/13 проверок пройдено, FAIL: 0` summary are printed; the script exits
+without Flask; (14) `/api/docs` returns `200 text/html` and
+`/api/openapi.json` is valid JSON with `info.title = Volga Trip Planner API`,
+all 7 new and 14 legacy paths, correct methods/`200` responses and required
+`components.schemas`; (15) spec validation with `openapi-spec-validator`
+(warning and skip if the package is not installed); (16) with
+`APP_ROLE=tourist` and with `API_DOCS_ENABLED=false` `/api/docs` returns
+`403`/`404` while `/api/openapi.json` stays `200` (in-process mode). A
+`№ | Проверка | Статус | Время | Детали` table and
+`Итого: 16/16 проверок пройдено, FAIL: 0` summary are printed; the script exits
 with code `0` only when every check passes.
+
+## Swagger UI / OpenAPI (Stage C.2)
+
+- Swagger UI: <http://localhost:5000/api/docs>
+- OpenAPI JSON: <http://localhost:5000/api/openapi.json>
+
+**Tool choice.** `api/schemas.py` keeps plain dataclasses with custom parsers,
+so moving to Pydantic/spectree or Marshmallow/flask-smorest would require
+refactoring blueprints and contracts. Instead, **Flasgger 0.9.7.1** is used as
+the minimal documentation layer with OpenAPI 3.0.3 (`api/docs.py`). Paths and
+models are plain Python dicts in `api/openapi_*.py`; existing routes and
+validation are untouched. Spec schemas with `$ref` are converted by Flasgger
+from config `definitions` into `components.schemas`; the UI is served with
+`uiversion=3`.
+
+**Environment variables** (also in `.env.example`):
+
+| Variable | Meaning | Default |
+| --- | --- | --- |
+| `API_DOCS_ENABLED` | toggles Swagger UI (`/api/docs`); OpenAPI JSON stays available | `true` |
+| `API_DOCS_PATH` | Swagger UI path | `/api/docs` |
+| `OPENAPI_PATH` | OpenAPI JSON path | `/api/openapi.json` |
+
+**Access guard.** Swagger UI is allowed only when `APP_ROLE` is `researcher`
+(the default) or `dev`; otherwise (e.g. `APP_ROLE=tourist`) or when
+`API_DOCS_ENABLED=false`, the `before_request` hook returns `403`
+`{"error": "API documentation is disabled"}` for `/api/docs` and `/api/docs/*`.
+`GET /api/openapi.json` is always available (no secrets or local URLs in the
+examples) so SDK generation still works in production.
+
+**Tags in the UI:** `route` (optimize, replan, algorithms, mark-visited,
+trigger, overrides), `lab` (experiment), `attractions` (attractions list/detail
+and nearby), `routes` (routes list/detail and generate-route), `civilizations`,
+`regions`, `comments`, `ratings`, `audio`, `rag` (question), `system` (status).
+All endpoints include summary, description, parameters/body, request examples
+and response codes with `ErrorResponse`; all models are registered in
+`components.schemas`: `RouteRequest`, `ReplanRequest`, `MarkVisitedRequest`,
+`MarkVisitedResponse`, `TriggerRequest`, `TriggerResponse`,
+`OverridesResponse`, `RoutePoint`, `RouteResponse`, `AlgorithmInfo`,
+`AlgorithmsResponse`, `ExperimentRequest`, `ExperimentResponse`, `Attraction`,
+`Route`, `Civilization`, `Region`, `Comment`, `RatingRequest`,
+`ErrorResponse` plus auxiliary schemas.
+
+**Try optimize from the UI:** open `/api/docs` → tag **route** →
+`POST /api/route/optimize` → **Try it out**. The prefilled body is the
+balanced profile with `"algorithm": "greedy"` and `"seed": 42`; press
+**Execute** to get `200` with `RouteResponse` (`route`, `fitness`, `feasible`,
+`meta`). Change `"budget": -1` to see `400`, or `"algorithm": "nope"` to see
+`422` with `available`/`available_algorithms`.
+
+**Disable in production:**
+
+```bash
+APP_ROLE=tourist        # or
+API_DOCS_ENABLED=false
+```

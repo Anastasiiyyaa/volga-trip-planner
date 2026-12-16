@@ -21,6 +21,7 @@ OPTIMIZE_REQUEST_EXAMPLE: Dict[str, Any] = {
     "current_season": "s",
     "preferences": {"museums": 0.8, "ancient_sites": 0.6, "churches": 0.4},
     "weather_override": "clear",
+    "algorithm": "greedy",
     "seed": 42,
 }
 
