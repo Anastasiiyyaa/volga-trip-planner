@@ -42,6 +42,19 @@ def _get_bool(name: str, default: bool = False) -> bool:
     return os.getenv(name, str(default)).strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _get_str(name: str, default: str) -> str:
+    """Read a non-empty string setting, falling back to ``default``."""
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    return value.strip()
+
+
+def _get_path(name: str, default: str) -> Path:
+    """Read a path setting resolved against the backend directory."""
+    return _resolve_path(_get_str(name, default))
+
+
 def _get_origins() -> List[str]:
     """Parse a comma-separated CORS origin list."""
     raw = os.getenv("CORS_ORIGINS", "http://localhost:5173")
@@ -56,7 +69,7 @@ PORT: int = _get_int("PORT", 5000)
 LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO").upper()
 
 # Data files.
-ATTRACTIONS_CSV: Path = DATA_DIR / "attractions.csv"
+ATTRACTIONS_CSV: Path = _get_path("ATTRACTIONS_CSV", "data/attractions.csv")
 ROUTES_CSV: Path = DATA_DIR / "routes.csv"
 CIVILIZATIONS_CSV: Path = DATA_DIR / "civilizations.csv"
 REGIONS_DETAIL_CSV: Path = DATA_DIR / "regions_detail.csv"
@@ -67,6 +80,10 @@ RAW_PDFS_DIR: Path = DATA_DIR / "raw_pdfs"
 RAW_TXT_DIR: Path = DATA_DIR / "raw_txt"
 PROCESSED_DOCUMENTS_PATH: Path = DATA_DIR / "processed_documents.json"
 PROCESSING_STATS_PATH: Path = DATA_DIR / "processing_stats.json"
+
+# Algorithmic core / OSRM settings.
+OSRM_MATRICES_DIR: Path = _get_path("OSRM_MATRICES_DIR", "data/matrices")
+OSRM_URL: str = _get_str("OSRM_URL", "http://localhost:5000").rstrip("/")
 
 # RAG / ML settings.
 GIGACHAT_CREDENTIALS: str = os.getenv("GIGACHAT_CREDENTIALS", "")
