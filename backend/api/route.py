@@ -40,3 +40,9 @@ def replan_route() -> Any:
         logger.exception("Route replanning failed")
         return jsonify({"error": "Internal server error"}), 500
     return jsonify(to_dict(response))
+
+
+@bp.get("/algorithms")
+def list_algorithms() -> Any:
+    response = get_services().route_optimizer.algorithms_info()
+    return jsonify(to_dict(response))

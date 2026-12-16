@@ -14,6 +14,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import config
 from api.schemas import (
+    AlgorithmInfo,
+    AlgorithmsResponse,
     ReplanRequest,
     RoutePoint,
     RouteRequest,
@@ -33,6 +35,29 @@ from services.weather_service import WeatherService
 logger = logging.getLogger(__name__)
 
 ALLOWED_WEATHER_STATUSES = {"clear", "rain", "unknown"}
+
+ALGORITHM_DESCRIPTIONS: Dict[str, str] = {
+    "greedy": (
+        "Жадный алгоритм: на каждом шаге добавляет объект с максимальной "
+        "полезностью на минуту пути и осмотра среди допустимых по времени, "
+        "бюджету, доступности, семейным ограничениям и часам работы."
+    ),
+    "random_search": (
+        "Случайный перебор (baseline): генерирует k случайных совместимых "
+        "наборов объектов и оставляет лучший по fitness; ограничения "
+        "времени, бюджета и часов работы проверяются оценщиком маршрута."
+    ),
+}
+
+ALGORITHM_PARAMS: Dict[str, Dict[str, str]] = {
+    "greedy": {
+        "seed": "seed для совместимости интерфейса (алгоритм детерминирован)",
+    },
+    "random_search": {
+        "seed": "начальное зерно генератора случайных чисел",
+        "k": "число случайных попыток (по умолчанию 200)",
+    },
+}
 
 
 def _format_clock(minutes: float) -> str:
@@ -156,6 +181,20 @@ class RouteOptimizationService:
             meta_extra=None,
             record_plan=True,
         )
+
+    def algorithms_info(self) -> AlgorithmsResponse:
+        """Describe every registered algorithm and its parameters."""
+        algorithms = [
+            AlgorithmInfo(
+                name=name,
+                description=ALGORITHM_DESCRIPTIONS.get(
+                    name, "Зарегистрированный алгоритм оптимизации маршрута."
+                ),
+                params=dict(ALGORITHM_PARAMS.get(name, {})),
+            )
+            for name in sorted(ALGORITHMS)
+        ]
+        return AlgorithmsResponse(algorithms=algorithms, available_seeds=[])
 
     def replan(
         self, request: ReplanRequest, replan_reason: Optional[str] = None
