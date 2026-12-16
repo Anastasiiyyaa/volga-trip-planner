@@ -11,8 +11,9 @@ below are a local heuristic and should be refined with field experiments.
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .graph import haversine_km
 
@@ -141,3 +142,92 @@ class TrafficModel:
         zone_from = self.zone_factor(self.zone_for(lat_from, lon_from))
         zone_to = self.zone_factor(self.zone_for(lat_to, lon_to))
         return hour_mult * max(zone_from, zone_to)
+
+
+class TrafficOverrides:
+    """In-memory store of manual "traffic here" / "it is raining" triggers.
+
+    Entries live in process memory only (enough for the MVP; move to Redis or
+    a DB table in production). Coordinates are rounded to 3 decimal places
+    (~100 m) to form the lookup key. Rain and traffic triggers are stored
+    independently, so both can be active at the same point.
+    """
+
+    def __init__(self, default_ttl_min: int = 60) -> None:
+        self.default_ttl_min: int = max(int(default_ttl_min), 0)
+        # (kind, lat_round, lon_round) -> {'kind', 'factor', 'expires_at'}
+        # expires_at is a time.monotonic() timestamp.
+        self._items: Dict[Tuple[str, float, float], Dict[str, Any]] = {}
+
+    @staticmethod
+    def _key(lat: float, lon: float) -> Tuple[float, float]:
+        return (round(float(lat), 3), round(float(lon), 3))
+
+    def _ttl_seconds(self, ttl_min: Optional[int]) -> float:
+        ttl = self.default_ttl_min if ttl_min is None else max(int(ttl_min), 0)
+        return float(ttl) * 60.0
+
+    def set_rain(
+        self, lat: float, lon: float, ttl_min: Optional[int] = None
+    ) -> None:
+        lat_r, lon_r = self._key(lat, lon)
+        self._items[("rain", lat_r, lon_r)] = {
+            "kind": "rain",
+            "factor": None,
+            "expires_at": time.monotonic() + self._ttl_seconds(ttl_min),
+        }
+
+    def set_traffic(
+        self,
+        lat: float,
+        lon: float,
+        factor: float = 2.0,
+        ttl_min: Optional[int] = None,
+    ) -> None:
+        lat_r, lon_r = self._key(lat, lon)
+        self._items[("traffic", lat_r, lon_r)] = {
+            "kind": "traffic",
+            "factor": float(factor),
+            "expires_at": time.monotonic() + self._ttl_seconds(ttl_min),
+        }
+
+    def get_rain(self, lat: float, lon: float) -> bool:
+        self.sweep()
+        lat_r, lon_r = self._key(lat, lon)
+        return ("rain", lat_r, lon_r) in self._items
+
+    def get_traffic(self, lat: float, lon: float) -> Optional[float]:
+        self.sweep()
+        lat_r, lon_r = self._key(lat, lon)
+        item = self._items.get(("traffic", lat_r, lon_r))
+        if item is None:
+            return None
+        return float(item["factor"])
+
+    def sweep(self) -> None:
+        """Remove expired entries (called on every access)."""
+        now = time.monotonic()
+        expired = [
+            key for key, item in self._items.items() if item["expires_at"] <= now
+        ]
+        for key in expired:
+            self._items.pop(key, None)
+
+    def snapshot(self) -> Dict[str, List[List[float]]]:
+        """Return active overrides for ``GET /api/route/overrides``."""
+        self.sweep()
+        rain_points: List[List[float]] = []
+        traffic_points: List[List[float]] = []
+        for (kind, lat_r, lon_r), item in sorted(self._items.items()):
+            if kind == "rain":
+                rain_points.append([lat_r, lon_r])
+            elif kind == "traffic":
+                traffic_points.append([lat_r, lon_r, float(item["factor"])])
+        return {
+            "rain_points": rain_points,
+            "traffic_points": traffic_points,
+        }
+
+    def clear(self) -> None:
+        """Drop all overrides (handy for tests and local debugging)."""
+        self._items.clear()
