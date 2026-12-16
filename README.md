@@ -24,6 +24,17 @@
 | `OSRM_MATRICES_DIR` | папка с матрицами OSRM `distance.npy`, `duration.npy`, `meta.json` | `data/matrices` (относительно `backend/`) |
 | `ATTRACTIONS_CSV` | путь к CSV достопримечательностей | `data/attractions.csv` (относительно `backend/`) |
 | `OSRM_URL` | адрес запущенного OSRM Table API (только для скрипта сборки матриц) | `http://localhost:5000` |
+| `APP_ROLE` | роль приложения: `researcher` (доступен `/api/lab/experiment`) или `tourist` | `researcher` |
+| `WEATHER_API_BASE` | базовый URL прогноза Open-Meteo | `https://api.open-meteo.com/v1/forecast` |
+| `WEATHER_CACHE_TTL_SEC` | время жизни кэша погоды в памяти, сек | `7200` (2 часа) |
+| `WEATHER_RAIN_THRESHOLD` | порог вероятности осадков (доля 0..1), при котором считается дождь | `0.6` |
+| `TRAFFIC_ENABLED` | глобальный учёт пробок по умолчанию | `true` |
+| `TRAFFIC_WEEKEND_FACTOR` | дополнительный множитель часового коэффициента в выходные | `0.9` |
+| `TRAFFIC_OVERRIDE_TTL_MIN` | TTL ручного триггера «пробка» по умолчанию, мин | `60` |
+| `TRAFFIC_DEFAULT_FACTOR` | множитель пробки по умолчанию для триггера/`force_traffic` | `2.0` |
+| `RAIN_OVERRIDE_TTL_MIN` | TTL ручного триггера «дождь» по умолчанию, мин | `60` |
+| `LATE_ARRIVAL_THRESHOLD_MIN` | допустимое опоздание при `mark-visited` без перестроения, мин | `20` |
+| `AUTO_REPLAN_ENABLED` | автоматически перестраивать маршрут при опоздании (если клиент разрешил) | `true` |
 | `BOT_TOKEN` | токен устаревшего эталонного бота | пусто |
 
 > Старые ключи GigaChat и токен бота были скомпрометированы: отзовите их в личном кабинете и используйте только новые значения через окружение. В коде и в `.env.example` реальных секретов нет.
@@ -99,6 +110,7 @@ python scripts/build_faiss_index.py   # Windows без активированн�
 - `objective.py` — `ObjectiveFunction` с режимами `balanced`, `budget`, `express`.
 - `constraints.py` — `ConstraintChecker` (время, бюджет, доступность, family-friendly, часы работы, дубликаты).
 - `route_evaluator.py`, `problem.py`, `metrics.py` — сборка `Problem`, оценка маршрута и метрики.
+- `traffic.py` — `TrafficModel` (зоны и почасовые/будние коэффициенты), `TrafficOverrides` (ручные дождь/пробка с TTL в памяти) и `apply_traffic(graph, model, overrides, start_minute, start_weekday)`, возвращающий копию графа с изменёнными длительностями, но неизменными расстояниями.
 - `algorithms/` — `Protocol Optimizer`, `BaseOptimizer`, реализации `GreedyAlgorithm` (`greedy.py`) и `RandomSearch` (`random_search.py`), реестр `ALGORITHMS = {"greedy": ..., "random_search": ...}` и `get_algorithm(name)`.
 
 `OSRM_MATRICES_DIR` указывает на папку с `distance.npy` и `duration.npy`. Если папка пуста или файлов нет — ядро автоматически переходит на Haversine и пишет warning в лог. Готовые матрицы для 140 объектов уже лежат в `backend/data/matrices/`.
@@ -169,3 +181,248 @@ python scripts/build_osrm_matrices.py --csv data/attractions.csv --out-dir data/
 ## API
 
 Контракт сохранён полностью: `/api/attractions`, `/api/attractions/<id>`, `/api/routes`, `/api/routes/<id>`, `/api/civilizations`, `/api/civilizations/<id>`, `/api/regions/<id>`, `/api/audio`, `/api/nearby`, `/api/question`, `/api/comments`, `/api/rate-answer`, `/api/generate-route`, `/api/status`, а также раздача файлов `/images/...`, `/audio/...`, `/uploads/comments/...`.
+
+## HTTP API маршрутов, погоды и пробок (этап C)
+
+Новые endpoint'ы работают поверх `core/` (полный граф OSRM/Haversine пересобирается на каждый запрос; OSRM из кода не вызывается) и не меняют контракт старых маршрутов.
+
+| Метод и путь | Назначение |
+| --- | --- |
+| `POST /api/route/optimize` | Построить маршрут по профилю пользователя с учётом погоды и пробок. |
+| `POST /api/route/replan` | Перестроить маршрут из `current_position` без посещённых объектов. |
+| `GET /api/route/algorithms` | Список зарегистрированных алгоритмов, их описания и параметры. |
+| `POST /api/route/mark-visited` | Отметить посещение объекта; при опоздании выше порога — авто-репланирование. |
+| `POST /api/route/trigger` | Ручной триггер `rain` / `traffic` / `late`; сам маршрут не перестраивает. |
+| `GET /api/route/overrides` | Снимок активных ручных переопределений дождя и пробок. |
+| `POST /api/lab/experiment` | Серия прогонов алгоритмов по сидам (роль `researcher`, не более 50 прогонов). |
+
+Ошибки: `400` — некорректные поля/значения, `422` — неизвестный алгоритм (в теле есть `available` и `available_algorithms`), `403` — `/api/lab/experiment` при `APP_ROLE != researcher`, `500` — непредвиденная ошибка (логируется, клиенту отдаётся `{"error": "Internal server error"}`).
+
+### Примеры запросов и ответов
+
+`POST /api/route/optimize`:
+
+```bash
+curl -s -X POST http://localhost:5000/api/route/optimize \
+  -H "Content-Type: application/json" \
+  -d '{
+    "budget": 5000,
+    "time_limit": 480,
+    "mode": "balanced",
+    "transport": "car",
+    "start_point": [55.7963, 49.1088],
+    "start_time": 540,
+    "start_weekday": 0,
+    "current_season": "s",
+    "preferences": {"museums": 0.8, "ancient_sites": 0.6, "churches": 0.4},
+    "weather_override": "clear",
+    "seed": 42
+  }'
+```
+
+Ответ (для OSRM-матриц из репозитория; массив `route` сокращён до одного элемента):
+
+```json
+{
+  "route": [
+    {
+      "attraction_id": 124,
+      "name": "Петропавловский собор",
+      "arrival_time": 0,
+      "arrival_clock": "09:00",
+      "visit_duration_min": 30.0,
+      "cost_rub": 0.0,
+      "leg_distance_km": 0.0596,
+      "leg_duration_min": 0.0596,
+      "leg_duration_effective_min": 0.1394,
+      "S_effective": 0.5881,
+      "category": "churches",
+      "region": "tatarstan"
+    }
+  ],
+  "n_visited": 9,
+  "total_utility": 4.47836,
+  "total_time_min": 450.24,
+  "total_time_limit_min": 480,
+  "total_cost_rub": 480.0,
+  "total_budget_rub": 5000.0,
+  "total_distance_km": 10.73,
+  "feasible": true,
+  "violations": [],
+  "fitness": -0.2271,
+  "algorithm": "greedy",
+  "elapsed_sec": 0.004,
+  "iterations": 9,
+  "history": [],
+  "weather": "clear",
+  "traffic_applied": true,
+  "replan_triggered": false,
+  "replan_reason": null,
+  "overrides_active": {"rain": false, "traffic_factor": null},
+  "meta": {
+    "algorithm": "greedy",
+    "elapsed_sec": 0.004,
+    "iterations": 9,
+    "n_visited": 9,
+    "seed": 42,
+    "traffic_enabled": true,
+    "traffic_multiplier": 2.34,
+    "weather": "clear"
+  }
+}
+```
+
+`arrival_time` — минуты от старта поездки, `arrival_clock` — время на часах (`start_time + arrival_time`); `leg_duration_effective_min` — длительность плеча с учётом пробок, `leg_duration_min` — базовое время OSRM/Хаверсина. `meta.traffic_multiplier` — средний множитель пробок по рёбрам маршрута. Полезные флаги запроса: `force_rain: true` (требует `start_point`, иначе `400`) ставит дождевой override в `start_point` на `rain_ttl_min` минут; `force_traffic: true` (тоже требует `start_point`) ставит override пробки с `traffic_factor` на `traffic_ttl_min`; `traffic_override` — единый отладочный множитель для всех рёбер; `traffic_enabled: false` отключает и модель пробок, и override (если override при этом активен, в `meta` появляется `traffic_override_disabled: true`); `weather_override: "clear" | "rain" | "unknown"` задаёт погоду вручную без запроса к Open-Meteo. При `budget: 0` остаются только бесплатные объекты; при крошечном `time_limit`, когда не помещается ни один объект, возвращается `200` с пустым допустимым маршрутом.
+
+`POST /api/route/replan` — те же поля профиля плюс `current_position`, `visited_ids` и необязательный `replan_reason`:
+
+```bash
+curl -s -X POST http://localhost:5000/api/route/replan \
+  -H "Content-Type: application/json" \
+  -d '{
+    "budget": 5000, "time_limit": 480, "mode": "balanced", "transport": "car",
+    "start_point": [55.7963, 49.1088], "start_time": 540, "start_weekday": 0,
+    "current_season": "s", "preferences": {"museums": 0.8, "ancient_sites": 0.6, "churches": 0.4},
+    "weather_override": "clear", "seed": 42,
+    "current_position": [55.799444, 49.104167],
+    "visited_ids": [124, 132],
+    "replan_reason": "manual"
+  }'
+```
+
+В ответе `replan_triggered: true`, `replan_reason: "manual"`, посещённые id исключены из `route`, первое плечо считается по Хаверсину от `current_position`, а в `meta` добавляются `replan: true`, `visited_ids`, `current_position`, `replan_reason`. Без `current_position` — `400`.
+
+`GET /api/route/algorithms`:
+
+```bash
+curl -s http://localhost:5000/api/route/algorithms
+```
+
+```json
+{
+  "algorithms": [
+    {
+      "name": "greedy",
+      "description": "Жадный алгоритм: ...",
+      "params": {"seed": "seed для совместимости интерфейса (алгоритм детерминирован)"}
+    },
+    {
+      "name": "random_search",
+      "description": "Случайный перебор (baseline): ...",
+      "params": {"seed": "начальное зерно генератора случайных чисел", "k": "число случайных попыток (по умолчанию 200)"}
+    }
+  ],
+  "available_seeds": []
+}
+```
+
+`POST /api/route/mark-visited` — `attraction_id` должен быть из `attractions.csv`, `actual_arrival_time_min` — факт. время прибытия в минутах от старта плана, `actual_arrival_time_min - planned.arrival_time = deviation_min`. Перестроение происходит только если `deviation_min > LATE_ARRIVAL_THRESHOLD_MIN`, `replan_if_late: true`, `AUTO_REPLAN_ENABLED=true`, передан `base_request` и есть активный план; для перестроения нужен `current_position`, иначе `400`.
+
+```bash
+curl -s -X POST http://localhost:5000/api/route/mark-visited \
+  -H "Content-Type: application/json" \
+  -d '{
+    "attraction_id": 124,
+    "actual_arrival_time_min": 25,
+    "current_position": [55.799444, 49.104167],
+    "replan_if_late": true,
+    "base_request": {
+      "budget": 5000, "time_limit": 480, "mode": "balanced", "transport": "car",
+      "start_point": [55.7963, 49.1088], "start_time": 540, "start_weekday": 0,
+      "current_season": "s", "preferences": {"museums": 0.8, "ancient_sites": 0.6, "churches": 0.4},
+      "weather_override": "clear", "seed": 42
+    }
+  }'
+```
+
+Ответ без перестроения (например, отклонение `+5`):
+
+```json
+{"visited_ids": [124], "deviation_min": 5, "replan_triggered": false, "replan_reason": null, "route": null}
+```
+
+Ответ с перестроением (отклонение `+25`): `deviation_min: 25`, `replan_triggered: true`, `replan_reason: "time_deviation"`, `route` — полный `RouteResponse` с `replan_triggered: true`, `replan_reason: "time_deviation"` и `meta.replan_reason: "time_deviation"`. Раннее прибытие даёт отрицательное `deviation_min` и никогда не перестраивает маршрут. Если активного плана нет, возвращается `replan_reason: "no_plan"` и `route: null`. Неизвестный `attraction_id` или отрицательное время — `400`.
+
+`POST /api/route/trigger` — только выставляет override (или пишет запись в лог для `late`) и **никогда** не перестраивает маршрут; клиент сам решает, вызывать ли `/replan`. Повторный триггер в той же точке (координаты округляются до 3 знаков, ~100 м) перезаписывает фактор/TTL. Ответ: `{"kind": ..., "expires_at": <unix time>, "overrides_active": {"rain": bool, "traffic_factor": число|null}}`.
+
+```bash
+# дождь в точке на 60 минут
+curl -s -X POST http://localhost:5000/api/route/trigger \
+  -H "Content-Type: application/json" \
+  -d '{"kind": "rain", "position": [55.7963, 49.1088], "ttl_min": 60}'
+
+# пробка с множителем 2.0
+curl -s -X POST http://localhost:5000/api/route/trigger \
+  -H "Content-Type: application/json" \
+  -d '{"kind": "traffic", "position": [55.7963, 49.1088], "factor": 2.0, "ttl_min": 60}'
+
+# сообщение об опоздании (только лог, без изменения overrides)
+curl -s -X POST http://localhost:5000/api/route/trigger \
+  -H "Content-Type: application/json" \
+  -d '{"kind": "late", "position": [55.7963, 49.1088], "ttl_min": 30, "session_id": "demo"}'
+```
+
+`GET /api/route/overrides`:
+
+```bash
+curl -s http://localhost:5000/api/route/overrides
+```
+
+```json
+{
+  "rain_points": [[55.796, 49.109]],
+  "traffic_points": [[55.796, 49.109, 2.0]]
+}
+```
+
+`POST /api/lab/experiment` — роль `researcher` (иначе `403`), `algorithms` — непустой список известных алгоритмов (иначе `422` со списком доступных), `runs` ≤ 50 (иначе `400`), `seeds` опционально (иначе `base.seed + 0..runs-1`). Прогоны выполняются последовательно и не перезаписывают активный план.
+
+```bash
+curl -s -X POST http://localhost:5000/api/lab/experiment \
+  -H "Content-Type: application/json" \
+  -d '{
+    "base": {
+      "budget": 5000, "time_limit": 480, "mode": "balanced", "transport": "car",
+      "start_point": [55.7963, 49.1088], "start_time": 540, "start_weekday": 0,
+      "current_season": "s", "preferences": {"museums": 0.8, "ancient_sites": 0.6, "churches": 0.4},
+      "weather_override": "clear", "seed": 42
+    },
+    "algorithms": ["greedy", "random_search"],
+    "runs": 2
+  }'
+```
+
+Ответ содержит `results` (по элементу на алгоритм×сид: `algorithm`, `seed`, `fitness`, `feasible`, `n_visited`, `elapsed_sec`, `iterations`) и `summary` (по алгоритму: `mean_fitness`, `std_fitness`, `best_fitness`, `mean_n_visited`, `mean_elapsed_sec`, `feasibility_rate`).
+
+### Семантика погоды
+
+`WeatherService` (`backend/services/weather_service.py`) определяет статус `clear | rain | unknown` в порядке приоритета:
+
+1. **Ручной override** в `TrafficOverrides` (триггер `rain` или `force_rain=true`) — всегда `rain`.
+2. **Кэш в памяти процесса** по ключу `(round(lat, 3), round(lon, 3))` с TTL `WEATHER_CACHE_TTL_SEC` (по умолчанию 2 часа). Успешные ответы `clear`/`rain` кэшируются, поэтому Open-Meteo не вызывается на каждый запрос.
+3. **Open-Meteo** (`WEATHER_API_BASE`, HTTP через стандартную библиотеку `urllib`, без `requests`): запрашивается почасовой `precipitation_probability` на текущий и следующие ~2 часа; если максимум ≥ `WEATHER_RAIN_THRESHOLD * 100%`, статус `rain`, иначе `clear`.
+
+Любая сетевая/разборная ошибка логируется как warning и возвращает `unknown` **без кэширования**; `unknown` трактуется `UtilityCalculator` как `clear` (`K_weather = 1.0`). Для коэффициента `K_weather` открытые объекты в дождь получают понижающий коэффициент, закрытые — нет. `weather_override` в запросе полностью обходит сеть и override-хранилище (`clear`, `rain` или `unknown`). `force_rain=true` без `start_point` — `400`.
+
+### Семантика пробок
+
+Пробки — это множитель к **времени** OSRM/Хаверсина, физическое расстояние не меняется (подход time-dependent VRP, TDVRP: скорость зависит от времени/зоны, а не длина рёбер). `TrafficModel` (`backend/core/traffic.py`) задаёт зоны Казани (центр 1.3, спальные районы 1.1, выездные трассы 1.2, прочие 1.0) и почасовые коэффициенты для будней (07–09 — 1.8, 10–16 — 1.1, 17–19 — 1.9, 20–21 — 1.0, ночь — 0.8); в выходные берётся свой набор часовых коэффициентов, умноженный на `TRAFFIC_WEEKEND_FACTOR` (0.9). Множитель ребра = `max(модель(from,to), override(from), override(to))`, где override — ручной триггер пробки в точке. В этом MVP для всех рёбер используется один и тот же час старта (`start_time`), без накопления времени по маршруту (см. комментарий в `apply_traffic`).
+
+- `traffic_enabled=false` (в запросе или `TRAFFIC_ENABLED=false` в окружении) отключает и модель, и override — эффективные длительности плеч равны базовым; если при этом активен override или передан `traffic_override`, в `meta` выставляется `traffic_override_disabled: true`.
+- `traffic_override: 2.0` в запросе — единый отладочный множитель всех рёбер (также игнорируется при `traffic_enabled=false`).
+- `force_traffic: true` требует `start_point` (иначе `400`) и ставит override в `start_point` с `traffic_factor` и `traffic_ttl_min`.
+- Ручные override'ы (`rain`, `traffic`) хранятся **только в памяти процесса** (не в БД; для продакшена — Redis/таблица) в `TrafficOverrides`: ключ `(kind, round(lat,3), round(lon,3))`, поэтому дождь и пробка в одной точке сосуществуют независимо. TTL отсчитывается по `time.monotonic()`, истёкшие записи удаляются при каждом обращении/`snapshot`; `ttl_min: 0` истекает сразу. Содержимое видно через `GET /api/route/overrides`.
+
+### Проверка API (`test_api.py`)
+
+```bash
+cd backend
+python scripts/test_api.py                                   # Flask test client: сервер и интернет не нужны
+python scripts/test_api.py --base-url http://127.0.0.1:5000  # те же проверки против запущенного сервера
+```
+
+В режиме по умолчанию скрипт создаёт приложение через `create_app()`, подменяет `_fetch_open_meteo` детерминированной ясной погодой и сам очищает override'ы/кэш. При `--base-url` запросы идут по HTTP через `urllib`; очистка override'ов делается триггерами с `ttl_min: 0`, а проверки, требующие доступа к внутренним объектам (роль `tourist`, `no_plan`, сетевая ошибка погоды), выполняются только в режиме test client. Профили передают `weather_override`, чтобы результат не зависел от сети.
+
+Скрипт выполняет 13 проверок: (1) optimize на пяти профилях и поля `RouteResponse`/`meta`; (2) `/algorithms`, `400/422`, `budget=0`, `time_limit=1`, `unknown weather = clear` и сетевая ошибка → `unknown`; (3) `force_rain` и сравнение `clear/rain` по `K_weather`; (4) утренний час > обеденного в ядре и `traffic_enabled=false` как baseline; (5) replan без посещённых и с первым плечом от `current_position`; (6) lab experiment, summary, ошибки и роль; (7–9) `mark-visited`: `+5` без перестроения, `+25` → `time_deviation`, `replan_if_late=false`, раннее прибытие, `no_plan`, `400`; (10) дождевой триггер без авто-реплана; (11) триггеры `traffic`/`late` и `traffic_enabled=false`; (12) снимок `/overrides` и TTL=0; (13) юнит-проверка `TrafficOverrides` без Flask.
+
+В конце печатается таблица `№ | Проверка | Статус | Время | Детали` и итог `Итого: 13/13 проверок пройдено, FAIL: 0`; код возврата `0` только если прошли все проверки.
